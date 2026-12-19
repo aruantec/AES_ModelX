@@ -1,0 +1,21 @@
+[package]
+name = "aruanmodel3"
+version = "0.1.0"
+edition = "2024"
+description = "Sega Model 3 board emulation (PowerPC 603e/603ev CPU first) for AruanModelX"
+
+[features]
+audio = ["dep:aruanmodel-sound"]
+
+[dependencies]
+aruan-m68k = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
+aruan-snap = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
+aruanmodel-sound = { path = "../sound", optional = true }
+
+[dev-dependencies]
+# The root crate's ROM loader for the probe tool (the only ZIP reader).
+aruanmodelx = { path = ".." }
+png = "0.18"
+
+[profile.release]
+debug = 1

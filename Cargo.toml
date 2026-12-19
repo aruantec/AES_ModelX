@@ -1,0 +1,45 @@
+[package]
+name = "aruanmodelx"
+version = "0.1.0"
+edition = "2024"
+description = "Sega Model arcade board emulation for AES"
+
+[features]
+default = []
+player = ["sound","dep:minifb","dep:cpal","dep:gilrs"]
+sound = ["dep:aruanmodel-sound", "aruanmodel3?/audio"]
+model1 = ["dep:aruanarcade"]
+model3 = ["dep:aruanmodel3"]
+
+[[example]]
+name="model1_reset"
+required-features=["model1"]
+
+[[example]]
+name="model3_reset"
+required-features=["model3"]
+
+[[example]]
+name="av"
+required-features=["model1","model3","sound"]
+
+[[example]]
+name="audio"
+required-features=["sound"]
+
+[[example]]
+name="ride"
+required-features=["player"]
+
+[dependencies]
+minifb = { version = "0.28", optional = true }
+cpal = { version = "0.15.3", optional = true }
+gilrs = { version = "0.11", optional = true }
+aruanmodel-sound = { path="sound", optional=true }
+aruanarcade = { git = "https://github.com/aruantec/AES_Arcade", branch = "main", optional = true }
+aruanmodel3={ path="model3", optional=true }
+zip = { version = "9.0.2", default-features = false, features = ["deflate"] }
+crc32fast = "1"
+serde = { version = "1", features = ["derive"] }
+bincode = "1.3.3"
+png = "0.18"

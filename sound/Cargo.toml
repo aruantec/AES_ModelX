@@ -1,0 +1,11 @@
+[package]
+name = "aruanmodel-sound"
+version = "0.1.0"
+edition = "2024"
+description = "Sega Model arcade sound board"
+
+[dependencies]
+aruan-m68k = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
+aruan-snap = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
+aruangen = { git = "https://github.com/aruantec/AES_GEN", branch = "main" }
+crc32fast = "1"
