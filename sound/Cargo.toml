@@ -2,6 +2,8 @@
 name = "aruanmodel-sound"
 version = "0.1.0"
 edition = "2024"
+# https://polyformproject.org/licenses/noncommercial/1.0.0
+license = "PolyForm-Noncommercial-1.0.0"
 description = "Sega Model arcade sound board"
 
 [dependencies]

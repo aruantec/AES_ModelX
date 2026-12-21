@@ -23,6 +23,12 @@ pub fn render(v: &[u8], dst: &mut [u32], width: usize, height: usize) {
 
 /// When the 3D pass is active, only paint the requested group of planes.
 pub(crate) fn paint(v: &[u8], dst: &mut [u32], width: usize, height: usize, front: Option<bool>) {
+    paint_scaled::<1>(v, dst, width, height, front);
+}
+
+// Decode the native name tables and window bits once per source pixel.
+// Preserve transparency across every subsample of the foreground HUD.
+pub(crate) fn paint_scaled<const S: usize>(v: &[u8], dst: &mut [u32], width: usize, height: usize, front: Option<bool>) {
     if width == 0 || v.len() < REG + 0x70 {
         return;
     }
@@ -41,7 +47,7 @@ pub(crate) fn paint(v: &[u8], dst: &mut [u32], width: usize, height: usize, fron
         // The priority and pixel format fields change independently.
         // Byte planes retain their format when moved over the 3D layer.
         let packed = modes & (0x1000 << layer) != 0;
-        for (y, row) in dst.chunks_exact_mut(width).take(height).enumerate() {
+        for (y, row) in dst.chunks_exact_mut(width * S * S).take(height).enumerate() {
             // Screen-space window RAM selects between the two pages of
             // each pair, in 32-pixel columns. It does not scroll with tiles.
             let at = MASK + (y & 511) * 4;
@@ -93,7 +99,11 @@ pub(crate) fn paint(v: &[u8], dst: &mut [u32], width: usize, height: usize, fron
                         let at = PALETTE + (palette + pen as usize) * 4;
                         let c = u16::from_le_bytes([v[at], v[at + 1]]);
                         if c & 0x8000 == 0 {
-                            row[x + i] = rgb15(c);
+                            let pixel = rgb15(c);
+                            for sy in 0..S {
+                                let offset = (sy * width + x + i) * S;
+                                row[offset..offset+S].fill(pixel);
+                            }
                         }
                     }
                 }
@@ -131,6 +141,13 @@ mod tests {
         let mut line = [0; 5];
         render(&v, &mut line, 5, 1);
         assert_eq!(line, [rgb15(1), BLACK, rgb15(3), BLACK, BLACK]);
+        let mut scaled = [0x12345678; 80];
+        paint_scaled::<4>(&v, &mut scaled, 5, 1, None);
+        for row in scaled.chunks_exact(20) {
+            assert_eq!(&row[..4], &[rgb15(1); 4]);
+            assert_eq!(&row[4..8], &[0x12345678; 4]);
+            assert_eq!(&row[8..12], &[rgb15(3); 4]);
+        }
         v[MASK..MASK + 4].fill(0);
         render(&v, &mut line, 5, 1);
         assert_eq!(line, [BLACK, rgb15(2), BLACK, rgb15(4), BLACK]);

@@ -169,6 +169,11 @@ pub enum Format {
     Rgb1555,
     /// 4-bit red, green, blue, alpha (alpha in the low bits).
     Rgba4444,
+    /// One 4-bit intensity plane of the 16-bit texel (the shift selects the
+    /// nibble), used as coverage over the polygon's shaded color. Measured on
+    /// Daytona USA 2 PE: its smoke and flame slots hold four independent
+    /// 4-bit images, one per nibble, and word 6 formats 1-4 select them.
+    Nibble(u8),
 }
 
 /// A polygon's texture: where it sits in the sheet, its size and format.
@@ -211,7 +216,11 @@ impl Binding {
         let y = (h[5] & 0x1F) as usize * 32 + (h[4] >> 6 & 1) as usize * PAGE_H;
         let width = 32usize << (size >> 3 & 7);
         let height = 32usize << (size & 7);
-        let format = if h[6] >> 7 & 7 == 7 { Format::Rgba4444 } else { Format::Rgb1555 };
+        let format = match h[6] >> 7 & 7 {
+            7 => Format::Rgba4444,
+            n @ 1..=4 => Format::Nibble(nibble_shift(n as u8)),
+            _ => Format::Rgb1555,
+        };
         let contour = h[6] >> 31 != 0;
         let (fine, coarse) = uv_bits();
         let uv_scale = 1.0 / (1u32 << if h[1] & 0x40 != 0 { coarse } else { fine }) as f32;
@@ -221,8 +230,18 @@ impl Binding {
     /// The texel for vertex texture coordinates (wrapping).
     #[inline]
     pub fn sample(&self, tex: &Textures, u: f32, v: f32) -> u16 {
-        let tx = ((u * self.uv_scale).floor() as i64).rem_euclid(self.width as i64) as usize;
-        let ty = ((v * self.uv_scale).floor() as i64).rem_euclid(self.height as i64) as usize;
+        // Hardware texture sizes are powers of two. Masking the signed
+        // texel index also wraps negative coordinates across the seam.
+        let wrap = |v: f32, size: usize| {
+            let at = (v * self.uv_scale).floor() as i64;
+            if size.is_power_of_two() {
+                at as usize & (size - 1)
+            } else {
+                at.rem_euclid(size as i64) as usize
+            }
+        };
+        let tx = wrap(u, self.width);
+        let ty = wrap(v, self.height);
         tex.texel((self.x + tx) % SHEET_W, (self.y + ty) % SHEET_H)
     }
 }
@@ -237,8 +256,21 @@ impl Binding {
                 let n = |s: u16| (t >> s & 15) as u32 * 17;
                 ([n(12), n(8), n(4)], n(0))
             }
+            Format::Nibble(shift) => ([255; 3], (t >> shift & 15) as u32 * 17),
         }
     }
+
+    /// Formats whose texels carry coverage (drawn after the opaque scene).
+    pub fn has_alpha(&self) -> bool {
+        matches!(self.format, Format::Rgba4444 | Format::Nibble(_))
+    }
+}
+
+/// The nibble that 4-bit format `n` (1-4) reads: format 1 the top nibble.
+/// Measured: with this order Daytona USA 2 PE's tyre smoke draws as soft
+/// puffs; the reverse order draws the slot's flat gray planes as squares.
+fn nibble_shift(n: u8) -> u8 {
+    4 * (4 - n)
 }
 
 /// 1-5-5-5 texel to 8-bit RGB channels.
@@ -286,6 +318,7 @@ mod tests {
         // Texel index 3 is (1, 1); 8ths of a texel, wrapping by 32 texels.
         assert_eq!(bind.sample(&t, 8.0, 8.0), 3);
         assert_eq!(bind.sample(&t, 8.0 + 32.0 * 8.0, -31.0 * 8.0), 3);
+        assert_eq!(bind.sample(&t, -0.5, -0.5), bind.sample(&t, 31.0 * 8.0, 31.0 * 8.0));
         // Word 1 bit 6: whole texels.
         let coarse = Binding::from_header(&[0, 0x40, 0, 0, 0x60, 0x80, 0x400]).unwrap();
         assert_eq!((coarse.uv_scale, coarse.sample(&t, 1.0, 1.0)), (1.0, 3));
@@ -312,5 +345,24 @@ mod tests {
         assert_eq!(grate.format, Format::Rgba4444);
         assert_eq!(grate.rgba(0xBB3F), ([187, 187, 51], 255));
         assert_eq!(grate.rgba(0xF008).1, 136);
+    }
+
+    #[test]
+    fn formats_one_to_four_read_one_nibble_as_coverage() {
+        // Measured on Daytona USA 2 PE's smoke: word 6 bits 7-9 = 1 .. 4
+        // select the nibbles from the top down (0x482 = 1, 0x584 = 3).
+        let texel = 0x9C30;
+        let alpha = |w6: u32| {
+            let b = Binding::from_header(&[0, 0, 0, 0, 0, 0, w6]).unwrap();
+            assert!(b.has_alpha());
+            assert_eq!(b.rgba(texel).0, [255; 3]);
+            b.rgba(texel).1
+        };
+        assert_eq!(alpha(0x0481_8482), 9 * 17);
+        assert_eq!(alpha(0x0481_8504), 12 * 17);
+        assert_eq!(alpha(0x0481_8584), 3 * 17);
+        assert_eq!(alpha(0x0481_8604), 0);
+        let plain = Binding::from_header(&[0, 0, 0, 0, 0, 0, 0x0480_8400]).unwrap();
+        assert!(!plain.has_alpha());
     }
 }

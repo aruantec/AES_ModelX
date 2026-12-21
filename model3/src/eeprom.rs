@@ -16,6 +16,39 @@
 //! select (0x40), data in (0x20) and clock (0x80) and reads back what was
 //! written; data out is read at +4.
 
+// A local cabinet has no network peers. Present a standalone Link ID to
+// the operator program without rewriting either battery-backed copy.
+// Only handle the mirrored 58-byte operator format on linked driving boards.
+fn settings_crc(words: &[u16]) -> u16 {
+    let mut crc = 0u16;
+    for &word in words {
+        crc ^= word;
+        for _ in 0..16 {
+            crc = (crc << 1) ^ if crc & 0x8000 != 0 { 0x1021 } else { 0 };
+        }
+    }
+    crc
+}
+
+fn single_cabinet(words: &[u16; 64]) -> Option<[u16; 64]> {
+    const FIRST: usize = 6;
+    const SECOND: usize = 35;
+    const LINK: usize = 9;
+    if words[..3] != [0x4d33, 0x5345, 0x4741] // M3SEGA
+        || words[FIRST + LINK] >> 8 != 1
+        || words[FIRST..SECOND] != words[SECOND..]
+        || settings_crc(&words[FIRST..SECOND]) != words[3]
+    {
+        return None;
+    }
+    let mut local = *words;
+    // The car number occupies the low byte.
+    local[FIRST + LINK] &= 0xff;
+    local[SECOND + LINK] &= 0xff;
+    local[3] = settings_crc(&local[FIRST..SECOND]);
+    Some(local)
+}
+
 #[derive(Clone)]
 pub struct Eeprom {
     pub words: [u16; 64],
@@ -118,6 +151,10 @@ impl Eeprom {
 
     /// The CPU drives the three inputs.
     pub fn set_lines(&mut self, cs: bool, clk: bool, din: bool) {
+        self.set_cabinet_lines(cs, clk, din, false);
+    }
+
+    pub(crate) fn set_cabinet_lines(&mut self, cs: bool, clk: bool, din: bool, linked: bool) {
         if !cs {
             if self.cs {
                 self.finish();
@@ -158,17 +195,25 @@ impl Eeprom {
         self.shift = (self.shift << 1) | din as u32;
         self.count += 1;
         if self.count == 9 {
-            self.command();
+            self.command(linked);
         }
     }
 
-    fn command(&mut self) {
+    fn command(&mut self, linked: bool) {
         let op = (self.shift >> 6) & 3;
         let addr = (self.shift & 63) as usize;
         match op {
             2 => {
                 // READ: a dummy 0, then 16 bits.
-                self.out = self.words[addr] as u32;
+                let mut word = self.words[addr];
+                if linked
+                    && matches!(addr, 3 | 15 | 44)
+                    && let Some(local) = single_cabinet(&self.words)
+                    && std::env::var("M3_LINK_MODE").as_deref() != Ok("native")
+                {
+                    word = local[addr];
+                }
+                self.out = word as u32;
                 self.out_count = 16;
                 self.dout = false;
             }
@@ -236,6 +281,45 @@ mod tests {
         }
         e.set_lines(false, false, false);
         v
+    }
+
+    #[test]
+    fn single_cabinet_preserves_operator_data() {
+        let mut e = Eeprom::default();
+        e.words[..3].copy_from_slice(&[0x4d33, 0x5345, 0x4741]);
+        e.words[15] = 0x0107;
+        e.words[16] = 0x0102;
+        e.words.copy_within(6..35, 35);
+        e.words[3] = settings_crc(&e.words[6..35]);
+        let original = e.words;
+        let local = single_cabinet(&original).unwrap();
+        assert_eq!(local[15], 7);
+        assert_eq!(local[44], 7);
+        assert_eq!(local[3], settings_crc(&local[6..35]));
+        assert_eq!(local[6..35], local[35..]);
+        assert!(single_cabinet(&local).is_none());
+        for addr in 0..64 {
+            assert_eq!(read_word(&mut e, addr as u8), original[addr]);
+            if !matches!(addr, 3 | 15 | 44) {
+                assert_eq!(original[addr], local[addr]);
+            }
+        }
+        assert_eq!(e.words, original);
+        for i in [0, 3, 10, 44] {
+            let mut bad = original;
+            bad[i] ^= 1;
+            assert!(single_cabinet(&bad).is_none());
+        }
+        assert!(single_cabinet(&[0xffff; 64]).is_none());
+    }
+
+    #[test]
+    fn operator_checksum_matches_xmodem() {
+        // Standard check string with a leading zero to fill the first word.
+        assert_eq!(
+            settings_crc(&[0x0031, 0x3233, 0x3435, 0x3637, 0x3839]),
+            0x31c3
+        );
     }
 
     #[test]

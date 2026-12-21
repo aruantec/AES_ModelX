@@ -28,6 +28,9 @@ fn main() -> Result<(), String> {
         }
     }
     let mut m = Model3::new(RomSet { program, extra })?;
+    if let Ok(value) = std::env::var("M3_SCALE") {
+        m.set_resolution_scale(value.parse().map_err(|_| "M3_SCALE must be numeric")?);
+    }
     if let Some(p) = std::env::var("M3_PROT").ok().and_then(|v| v.parse().ok()) {
         m.set_protection_mode(p);
     }
@@ -42,8 +45,35 @@ fn main() -> Result<(), String> {
     let t = std::time::Instant::now();
     #[cfg(feature = "audio")]
     let (mut peak, mut nonzero, mut first) = ([0u16; 2], 0u64, None);
+    // M3_CADENCE=first frame (one-based). Count actual image changes in
+    // the playfield separately from the top and bottom HUD. Inspect the
+    // final timer as well, since background motion can hide slow gameplay.
+    let cadence_from = std::env::var("M3_CADENCE").ok().and_then(|v| v.parse::<u64>().ok());
+    let mut frame_times = Vec::new();
+    let mut previous = Vec::new();
+    let mut changes = 0;
+    let mut busy = 0;
+    let mut repeats = 0;
+    let mut longest = 0;
+    let mut comparisons = 0;
     for f in 0..frames {
+        let start = cadence_from.filter(|&first| f + 1 >= first).map(|_| std::time::Instant::now());
         m.run_frame()?;
+        if let Some(start) = start {
+            frame_times.push(start.elapsed().as_micros());
+            let (pixels, width, height) = m.framebuffer();
+            let field = &pixels[width * (height / 5)..width * (height * 4 / 5)];
+            if previous.len() == field.len() {
+                let count = previous.iter().zip(field).filter(|(a, b)| a != b).count();
+                comparisons += 1;
+                changes += u64::from(count > 0);
+                busy += u64::from(count > field.len() / 100);
+                repeats = if count == 0 { repeats + 1 } else { 0 };
+                longest = longest.max(repeats);
+            }
+            previous.clear();
+            previous.extend_from_slice(field);
+        }
         // A running 68000 and consumed serial bytes do not establish that
         // the player hears anything. Measure the stereo samples AES receives.
         #[cfg(feature = "audio")]
@@ -64,6 +94,15 @@ fn main() -> Result<(), String> {
             writeln!(w, "{f} cpu {:016X} all {:016X} pc {:08X} msr {:08X} cr {:08X} xer {:08X} lr {:08X} ctr {:08X} gpr {:08X?}",
                 hash(cpu), hash(&s), words[106], words[107], words[102], words[103], words[104], words[105], &words[2..34]).map_err(|e| e.to_string())?;
         }
+    }
+    if comparisons != 0 {
+        frame_times.sort_unstable();
+        let count = frame_times.len();
+        let mean = frame_times.iter().sum::<u128>() as f64 / count as f64;
+        let over = frame_times.iter().filter(|&&us| us > 16_666).count();
+        println!("core frames {count}, mean {mean:.0} us, p95 {} us, p99 {} us, over 60 Hz budget {over}",
+            frame_times[count * 95 / 100], frame_times[count * 99 / 100]);
+        println!("playfield changes {changes}/{comparisons}, over 1% {busy}, longest repeat {longest}");
     }
     println!("{frames} frames in {:?}", t.elapsed());
     #[cfg(feature = "audio")]

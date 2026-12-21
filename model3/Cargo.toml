@@ -2,6 +2,8 @@
 name = "aruanmodel3"
 version = "0.1.0"
 edition = "2024"
+# https://polyformproject.org/licenses/noncommercial/1.0.0
+license = "PolyForm-Noncommercial-1.0.0 AND BSD-3-Clause"
 description = "Sega Model 3 board emulation (PowerPC 603e/603ev CPU first) for AruanModelX"
 
 [features]

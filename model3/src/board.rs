@@ -125,6 +125,8 @@ struct Board {
     // On Step 1.5 the communication board occupies the original PCI window.
     step15: bool,
     link: Option<crate::link::Link>,
+    /// Step 2 security device (staging RAM at FE180000, port at FE1A0000).
+    security: Option<crate::security::Security>,
     clock: rtc::Clock,
     /// Measurement: value returned by the interrupt controller's +0x10.
     irq10: u8,
@@ -140,6 +142,8 @@ struct Board {
     /// Diagnostic outputs at +0x1C blink during faults and count down
     /// during the attract sequence. They do not mask board interrupts.
     diagnostics: u8,
+    /// Observation only. Count otherwise unhandled reads even without tracing.
+    expansion_reads: u64,
     /// Interrupt sources of the 2D chip (status bits 0-3): pending until
     /// acknowledged at 0xF118_0010, gated by the enable at 0xF118_000C
     /// (all enabled until the program first writes it: Daytona 2 takes
@@ -149,6 +153,18 @@ struct Board {
     /// Set once the program has programmed the 2D chip's timing
     /// (0xF118_0008); frame interrupts start then.
     video_timing_on: bool,
+    /// Measurement: how the guest consumes the frame interrupt bit. `bit` is
+    /// the status bit the frame sets (`Model3::set_vblank_bit`);
+    /// `unacked` counts frames that started while the previous frame's bit
+    /// was still set, `seen` controller status reads that returned it and
+    /// `acked` ack writes that cleared it. `first` keeps the cycle offset of
+    /// the first few acks inside their frame.
+    vbl_bit: u8,
+    vbl_unacked: u64,
+    vbl_seen: u64,
+    vbl_acked: u64,
+    vbl_ack_offsets: Vec<u64>,
+    vbl_frame_start: u64,
     irq_keep: bool,
     /// The two input bytes at I/O +0x08 / +0x0C (measured: read once a
     /// frame by the boot program; bit meanings under measurement).
@@ -167,6 +183,9 @@ struct Board {
     dma_count: u64,
     /// The first DMA transfers (source, destination, count word).
     dma_log: Vec<(u32, u32, u32)>,
+    /// Measurement: transfers into the texture port (source, count, bank
+    /// latch, control, CPU cycle), the first 96.
+    tex_dma: Vec<(u32, u32, u8, u8, u64)>,
     /// The 0xC200_0000 device's indirect registers (as the CPU reads them).
     c2_index: u32,
     c2_regs: [u32; 64],
@@ -294,6 +313,7 @@ impl Board {
             scsi: scsi::Controller::default(),
             step15: false,
             link: None,
+            security: None,
             clock: rtc::Clock::default(),
             irq10: std::env::var("M3_IRQ10").ok().and_then(|v| u8::from_str_radix(&v, 16).ok()).unwrap_or(0),
             watch_addrs: std::env::var("M3_WADDR").map(|v| v.split(',').filter_map(|a| u32::from_str_radix(a.trim(), 16).ok()).collect()).unwrap_or_default(),
@@ -302,8 +322,15 @@ impl Board {
             jtag: jtag_chain(bridge, false),
             real3d: Default::default(),
             diagnostics: 0,
+            expansion_reads: 0,
             video_irq_pending: 0,
             video_timing_on: false,
+            vbl_bit: 1,
+            vbl_unacked: 0,
+            vbl_seen: 0,
+            vbl_acked: 0,
+            vbl_ack_offsets: Vec::new(),
+            vbl_frame_start: 0,
             video_irq_enable: std::env::var("M3_VIRQ_EN").ok().and_then(|v| u8::from_str_radix(&v, 16).ok()).unwrap_or(0xFF),
             irq_keep: std::env::var("M3_IRQ_KEEP").is_ok(),
             ports: [0xFF; 3],
@@ -320,6 +347,7 @@ impl Board {
             dma_dst: 0,
             dma_count: 0,
             dma_log: Vec::new(),
+            tex_dma: Vec::new(),
             c2_index: 0,
             c2_regs: {
                 let mut r = [0u32; 64];
@@ -357,7 +385,11 @@ impl Board {
             // Step 2 selects successive 8 MiB banks with line values
             // 0, 1, 4, 5. The second socket group starts at 16 MiB.
             // Keep the low address bits identical for CPU and PCI reads.
-            bank = (bank & 1) | ((bank & 4) >> 1) | ((bank & 2) << 1);
+            // Measured: Daytona USA 2 PE's attract mode alternates latch FA
+            // and F7 (line 3) and reads a table from the upper 32 MiB; with
+            // line 3 ignored it read bank 0 and dereferenced 0x026B0309.
+            // Line 1 keeps its earlier role; either line sets the third bit.
+            bank = (bank & 1) | ((bank & 4) >> 1) | (((bank >> 1) | (bank >> 3)) & 1) << 2;
         }
         Some(((bank << 23) | o) % self.data.len())
     }
@@ -607,6 +639,9 @@ impl Board {
         }
         if a & !3 == self.irq.base + 0x18 {
             let v = self.pending_irq();
+            if self.video_irq_pending & self.video_irq_enable & (1 << self.vbl_bit) != 0 {
+                self.vbl_seen += 1;
+            }
             // Measurement: M3_IRQ_KEEP=1 keeps the bits on a status read.
             if !self.irq_keep {
                 self.irq.status = 0;
@@ -615,11 +650,24 @@ impl Board {
             self.other(a, None);
             return (v as u64) << (8 * (n - 1));
         }
+        if crate::security::Security::contains(a) && n == 4
+            && let Some(security) = &mut self.security && security.has_key()
+        {
+            let value = security.read(a);
+            self.other(a, None);
+            return value as u64;
+        }
+        if a >> 16 == 0xfe1a && self.pci.bridge == Bridge::Mpc106 {
+            self.expansion_reads = self.expansion_reads.saturating_add(1);
+        }
         self.other(a, None);
         0
     }
 
     fn write_n(&mut self, a: u32, n: usize, v: u64) {
+        if crate::security::Security::contains(a) && n == 4 && let Some(security) = &mut self.security {
+            security.write(a, v as u32);
+        }
         if let Some(off) = crate::link::Link::offset(a, n) && let Some(link) = &mut self.link {
             link.sync(self.serial_cycle, self.cpu_hz);
             link.write(off, n, v);
@@ -647,7 +695,15 @@ impl Board {
             self.other(a, Some(v));
             self.eeprom_latch = (v >> (8 * (n - 1))) as u8;
             let l = self.eeprom_latch;
-            self.eeprom.set_lines(l & 0x40 != 0, l & 0x80 != 0, l & 0x20 != 0);
+            // A cabinet with the link board present reports its link state
+            // through the EEPROM data line (Codex, 22:18 UTC: single mode
+            // confirmed on Step 1.5 Scud Race too, so both bridges pass it).
+            self.eeprom.set_cabinet_lines(
+                l & 0x40 != 0,
+                l & 0x80 != 0,
+                l & 0x20 != 0,
+                self.link.is_some(),
+            );
             return;
         }
         if a & !7 == self.eeprom_base + 0x40000 {
@@ -700,6 +756,9 @@ impl Board {
                     *self.dma_kinds.entry((self.dma_src >> 20, self.dma_dst >> 20, le, self.dma_ctrl)).or_insert(0) += 1;
                     if self.dma_log.len() == 64 { self.dma_log.remove(32); }
                     self.dma_log.push((self.dma_src, self.dma_dst, le));
+                    if self.dma_dst >> 24 == 0x94 && self.tex_dma.len() < 96 {
+                        self.tex_dma.push((self.dma_src, le, self.data_bank, self.dma_ctrl, self.serial_cycle));
+                    }
                     let (mut s, mut d) = (self.dma_src, self.dma_dst);
                     for _ in 0..(le & 0x00FF_FFFF) {
                         let w = self.read_raw(s, 4);
@@ -789,7 +848,17 @@ impl Board {
                 self.video_timing_on = true;
             }
             if a & !3 == 0xF118_0010 && a & 3 == 0 {
-                self.video_irq_pending &= !((v >> (8 * (n - 1))) as u8);
+                let ack = (v >> (8 * (n - 1))) as u8;
+                if ack & (1 << self.vbl_bit) != 0
+                    && self.video_irq_pending & (1 << self.vbl_bit) != 0
+                {
+                    self.vbl_acked += 1;
+                    if self.vbl_ack_offsets.len() < 8 {
+                        self.vbl_ack_offsets
+                            .push(self.serial_cycle.wrapping_sub(self.vbl_frame_start));
+                    }
+                }
+                self.video_irq_pending &= !ack;
             }
             // Measurement: the 2D video registers show up in block traces.
             if a >= 0xF118_0000 && self.trace_block == Some(0xF118_0000) && self.trace.len() < 200_000 {
@@ -956,6 +1025,8 @@ pub struct Model3 {
     inputs: [Inputs; 2],
     frame: u64,
     framebuffer: Vec<u32>,
+    output_scale: usize,
+    fault_frames: u8,
     video_rom: crate::geometry::VideoRom,
     raster: Option<crate::raster::Raster>,
     /// The last exceptions taken: (vector address, SRR0, SRR1).
@@ -968,7 +1039,13 @@ pub struct Model3 {
     /// report: what the program's miss handler does with the registers.
     after_miss: Vec<(u32, u32)>,
     miss_regs: Option<[u32; 6]>,
+    /// Measurement: the last TLB misses (vector, SRR0, DMISS, IMISS) and the
+    /// instruction addresses (with MSR) that follow the latest one.
+    last_misses: std::collections::VecDeque<(u32, u32, u32, u32)>,
+    after_last_miss: Vec<(u32, u32)>,
     vblank_bit: u8,
+    render_irq: bool,
+    render_edges: u64,
     /// The data accesses just before the first TLB miss.
     before_miss: Vec<(u32, u32, u8, bool, u64)>,
     /// MSR[PR] changes: (pc before, pc after, MSR after, SRR1).
@@ -1019,6 +1096,13 @@ impl Model3 {
         let pvr = if rom.len() <= 2 << 20 { PVR_603E } else { PVR_603EV };
         let mut board = Board::new(rom);
         let bridge_is_106 = board.pci.bridge == crate::pci::Bridge::Mpc106;
+        if bridge_is_106 {
+            let fingerprint = crate::security::fingerprint(&board.rom);
+            // The key is never built in: it comes from a `.key` file in the set.
+            let mut security = crate::security::Security::new(crate::security::key_from_set(&roms.extra));
+            security.fingerprint = fingerprint;
+            board.security = Some(security);
+        }
         if !bridge_is_106 && step15_driving_board(&roms.extra) {
             board.step15 = true;
             board.jtag = jtag_chain(Bridge::Mpc105, true);
@@ -1046,6 +1130,11 @@ impl Model3 {
         }
         #[cfg(feature = "audio")]
         { board.audio = crate::audio::Audio::from_roms(&roms.extra)?; }
+        // Measurement (M3_CPU_MUL=n): n times the instructions per frame,
+        // timers unchanged in real time, to test whether a game is starved.
+        if let Some(mul) = std::env::var("M3_CPU_MUL").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m > 1) {
+            board.cpu_hz *= mul;
+        }
         Ok(Model3 {
             cpu: Ppc603::new(pvr, tb_period(board.cpu_hz)),
             board,
@@ -1054,13 +1143,13 @@ impl Model3 {
             inputs: [Inputs::default(); 2],
             frame: 0,
             framebuffer: vec![0; 496 * 384],
+            output_scale: 1,
+            fault_frames: 0,
             video_rom: crate::geometry::VideoRom::from_extra(roms.extra),
-            // Early boards have a working geometry path. Keep the later
-            // bridge opt-in until live viewports there have been verified.
+            // Keep tile-only output available for isolation runs.
             raster: match std::env::var("M3_FLAT").as_deref() {
                 Ok("0") => None,
-                Ok("1") => Some(crate::raster::Raster::new()),
-                _ => (!bridge_is_106).then(crate::raster::Raster::new),
+                _ => Some(crate::raster::Raster::at_scale(1)),
             },
             exceptions: Default::default(),
             hot: Default::default(),
@@ -1068,9 +1157,13 @@ impl Model3 {
             irq_taken: 0,
             after_miss: Vec::new(),
             miss_regs: None,
+            last_misses: Default::default(),
+            after_last_miss: Vec::new(),
             // Measured: Daytona USA 2 PE's main loop only runs with the frame
             // interrupt on status bit 1 (bits 0 and 2-7 leave it waiting).
             vblank_bit: 1,
+            render_irq: std::env::var("M3_RENDER_IRQ").as_deref() != Ok("0"),
+            render_edges: 0,
             before_miss: Vec::new(),
             pr_changes: Vec::new(),
             pcs: Default::default(),
@@ -1112,6 +1205,7 @@ impl Model3 {
     /// Measurement hook: the interrupt status bit the frame interrupt sets.
     pub fn set_vblank_bit(&mut self, bit: u8) {
         self.vblank_bit = bit & 7;
+        self.board.vbl_bit = bit & 7;
     }
 
     /// Measurement hook: page protection mode (see `Ppc603::prot_mode`).
@@ -1158,12 +1252,25 @@ impl Model3 {
         let end = self.cpu.cycles + self.board.cpu_hz / FRAME_HZ;
         // The frame interrupt (vertical blank) sets its status bit.
         self.board.clock.frame();
+        self.board.vbl_frame_start = self.cpu.cycles;
         if self.board.video_timing_on || std::env::var("M3_VBL_ALWAYS").is_ok() {
+            if self.board.video_irq_pending & (1 << self.vblank_bit) != 0 {
+                self.board.vbl_unacked += 1;
+            }
             self.board.video_irq_pending |= 1 << self.vblank_bit;
         }
         // Measurement: M3_VIRQ = more 2D chip interrupt bits at frame start.
         if let Some(b) = std::env::var("M3_VIRQ").ok().and_then(|v| u8::from_str_radix(&v, 16).ok()) {
             self.board.video_irq_pending |= b;
+        }
+        // Measurement: M3_ANALOG = eight comma-separated ADC values for
+        // player 1 (scratch probes have no cabinet to drive the ADC).
+        if let Ok(v) = std::env::var("M3_ANALOG") {
+            for (i, s) in v.split(',').take(8).enumerate() {
+                if let Ok(b) = s.trim().parse::<u8>() {
+                    self.inputs[0].analog[i] = b;
+                }
+            }
         }
         self.board.ports = self.board.cabinet.sample(&self.inputs);
         // Measurement: M3_PORTS = "port:hex:from-to;..." input bytes by frame.
@@ -1186,6 +1293,53 @@ impl Model3 {
             }
         }
         self.irq_raised += 1;
+        // The original PCI mover submits dynamic polygons and the display
+        // list together, then rings the command port. With only a retrace
+        // event, the CPU parks for a whole extra refresh on each submission.
+        // Provisional timing: sample completion halfway through scanout.
+        // Never advance the display clock, sound or inputs twice per frame.
+        if self.render_irq && self.board.video_timing_on
+            && self.board.pci.bridge == Bridge::Mpc105 && !self.board.step15
+        {
+            let before = self.scene_writes();
+            self.run_cpu_until(self.cpu.cycles + (end - self.cpu.cycles) / 2);
+            self.complete_scene(before);
+        }
+        self.run_cpu_until(end);
+        // Flush the cabinet up to the exact CPU time at save boundaries.
+        if let Some(link) = &mut self.board.link {
+            link.sync(self.cpu.cycles, self.board.cpu_hz);
+        }
+        self.frame += 1;
+        #[cfg(feature = "audio")]
+        if let Some(audio) = &mut self.board.audio { audio.frame(); }
+        // Avoid reporting normal device probing or transient exceptions as a stall.
+        let fault = self.board.expansion_reads != 0
+            && self.cpu.srr1 & crate::ppc::PROG_ILLEGAL != 0
+            && self.cpu.msr & crate::ppc::MSR_EE == 0
+            && self.cpu.pc >= self.board.rom_base;
+        self.fault_frames = if fault { self.fault_frames.saturating_add(1) } else { 0 };
+        self.render_frame();
+        Ok(())
+    }
+
+    fn scene_writes(&self) -> [u64; 3] {
+        [0x98, 0x8e, 0x88].map(|page| {
+            self.board.real3d.regions.get(&page).map_or(0, |region| region.writes)
+        })
+    }
+
+    fn complete_scene(&mut self, before: [u64; 3]) {
+        let line = 1 << self.vblank_bit;
+        if self.board.video_irq_enable & line != 0 && self.board.video_irq_pending & line == 0
+            && self.scene_writes().iter().zip(before).all(|(&now, was)| now > was)
+        {
+            self.board.video_irq_pending |= line;
+            self.render_edges += 1;
+        }
+    }
+
+    fn run_cpu_until(&mut self, end: u64) {
         let mut n = 0u32;
         if self.jit {
             // Same sync points as the loop below (Host for Board).
@@ -1232,6 +1386,10 @@ impl Model3 {
                     d = (0..32).map(|i| (i as u8, self.cpu.gpr[i])).collect();
                     d.push((32, self.cpu.cr));
                 }
+                // M3_WATCH_LAST=1 keeps the latest 4000 instead of the first.
+                if self.watch_log.len() == 4000 && std::env::var_os("M3_WATCH_LAST").is_some() {
+                    self.watch_log.pop_front();
+                }
                 if self.watch_log.len() < 4000 { self.watch_log.push_back((pc0, d)); }
             }
             if self.cpu.excepted && self.cpu.pc & 0xFFFF == crate::ppc::EXC_DSI {
@@ -1246,6 +1404,15 @@ impl Model3 {
                 self.miss_regs = Some([c.dmiss, c.dcmp, c.hash1, c.hash2, c.imiss, c.icmp]);
                 self.board.capture = Some(Vec::new());
                 self.before_miss = self.board.recent.iter().copied().collect();
+            }
+            if self.after_last_miss.len() < 96 {
+                self.after_last_miss.push((self.cpu.pc, self.cpu.msr));
+            }
+            if self.cpu.excepted && matches!(self.cpu.pc & 0xFFFF, 0x1000 | 0x1100 | 0x1200) {
+                let c = &self.cpu;
+                if self.last_misses.len() == 8 { self.last_misses.pop_front(); }
+                self.last_misses.push_back((c.pc, c.srr0, c.dmiss, c.imiss));
+                self.after_last_miss.clear();
             }
             if self.cpu.excepted && self.cpu.pc & 0xFFFF == crate::ppc::EXC_EXTERNAL {
                 self.irq_taken += 1;
@@ -1262,32 +1429,53 @@ impl Model3 {
                 *self.hot.entry(self.cpu.pc).or_insert(0) += 1;
             }
         }
-        // Flush the cabinet up to the exact CPU time at save boundaries.
-        if let Some(link) = &mut self.board.link {
-            link.sync(self.cpu.cycles, self.board.cpu_hz);
+    }
+
+    /// Diagnostic only. Leave the guest running so a trace or state can be captured.
+    pub fn expansion_fault(&self) -> bool { self.fault_frames >= 60 }
+
+    pub const MAX_SCALE: u8 = 4;
+
+    /// Rebuild the current picture without advancing guest time. Resolution
+    /// is host configuration, so loading a snapshot preserves the selection.
+    pub fn set_resolution_scale(&mut self, scale: u8) {
+        let scale = usize::from(scale.clamp(1, Self::MAX_SCALE));
+        if self.output_scale == scale { return; }
+        self.output_scale = scale;
+        if self.raster.is_some() {
+            self.raster = Some(crate::raster::Raster::at_scale(scale));
         }
-        self.frame += 1;
-        #[cfg(feature = "audio")]
-        if let Some(audio) = &mut self.board.audio { audio.frame(); }
+        self.framebuffer.resize(496 * 384 * scale * scale, 0);
         self.render_frame();
-        Ok(())
     }
 
     fn render_frame(&mut self) {
-        let format = self.scene_format();
-        if let Some(raster) = &mut self.raster {
-            self.framebuffer.fill(0xff000000);
-            crate::tilegen::paint(&self.board.vram, &mut self.framebuffer, 496, 384, Some(false));
-            raster.draw(&self.board.real3d, &self.video_rom, format, &mut self.framebuffer);
-            crate::tilegen::paint(&self.board.vram, &mut self.framebuffer, 496, 384, Some(true));
-        } else {
-            draw_text_layer(&self.board.vram, &mut self.framebuffer, 496, 384);
+        match self.output_scale {
+            2 => self.render_scaled::<2>(),
+            3 => self.render_scaled::<3>(),
+            4 => self.render_scaled::<4>(),
+            _ => self.render_scaled::<1>(),
         }
     }
 
-    /// Composited 496 x 384 output. Untextured 3D is experimental.
+    fn render_scaled<const S: usize>(&mut self) {
+        let format = self.scene_format();
+        self.framebuffer.fill(0xff000000);
+        let planes = |pixels: &mut [u32], front| {
+            crate::tilegen::paint_scaled::<S>(&self.board.vram, pixels, 496, 384, front);
+        };
+        if let Some(raster) = &mut self.raster {
+            planes(&mut self.framebuffer, Some(false));
+            raster.draw(&self.board.real3d, &self.video_rom, format, &mut self.framebuffer);
+            planes(&mut self.framebuffer, Some(true));
+        } else {
+            planes(&mut self.framebuffer, None);
+        }
+    }
+
+    /// Composited ARGB pixels and their current dimensions.
     pub fn framebuffer(&self) -> (&[u32], usize, usize) {
-        (&self.framebuffer, 496, 384)
+        (&self.framebuffer, 496 * self.output_scale, 384 * self.output_scale)
     }
 
     pub fn take_audio(&mut self) -> Vec<i16> {
@@ -1325,6 +1513,13 @@ impl Model3 {
         self.board.jtag.save(&mut w);
         if let Some(link) = &self.board.link {
             let state = link.save();
+            w.extend((state.len() as u32).to_le_bytes());
+            w.extend(state);
+        }
+        // Optional tagged block; states without it load with a fresh device.
+        if let Some(security) = &self.board.security {
+            let state = security.save();
+            w.extend(b"SC01");
             w.extend((state.len() as u32).to_le_bytes());
             w.extend(state);
         }
@@ -1395,6 +1590,25 @@ impl Model3 {
                 .ok_or("Truncated link state")?;
             (Some(crate::link::Link::restore(bytes)?), rest)
         } else { (self.board.link.as_ref().map(|_| Default::default()), tail) };
+        let (bytes, tail) = match tail.strip_prefix(b"SC01") {
+            Some(rest) => {
+                let (len, rest) = rest.split_at_checked(4).ok_or("Missing security device size")?;
+                let (bytes, rest) = rest.split_at_checked(u32::from_le_bytes(len.try_into().unwrap()) as usize)
+                    .ok_or("Truncated security device state")?;
+                (Some(bytes), rest)
+            }
+            None => (None, tail),
+        };
+        let security = match &self.board.security {
+            Some(device) => {
+                let mut fresh = crate::security::Security::new(device.key());
+                fresh.fingerprint = device.fingerprint;
+                if let Some(bytes) = bytes { fresh.restore(bytes)?; }
+                Some(fresh)
+            }
+            None if bytes.is_some() => return Err("Model 3 board mismatch".into()),
+            None => None,
+        };
         let clock = if io.len() >= IO_CLOCK_SIZE { rtc::Clock::restore(&io[152..169])? } else { Default::default() };
         let eeprom = if io.len() >= IO_EEPROM_SIZE {
             Some(crate::eeprom::Eeprom::restore(&io[IO_CLOCK_SIZE + 1..IO_EEPROM_SIZE])?)
@@ -1415,9 +1629,12 @@ impl Model3 {
         self.board.jtag = jtag;
         self.board.sound_tx = sound_tx;
         self.board.diagnostics = diagnostics;
+        self.board.expansion_reads = 0;
+        self.fault_frames = 0;
         self.board.scsi = Default::default();
         self.board.clock = clock;
         self.board.link = link;
+        self.board.security = security;
         if let Some(link) = &mut self.board.link {
             link.rebase(self.cpu.cycles, self.board.cpu_hz);
         }
@@ -1470,7 +1687,7 @@ impl Model3 {
         // later frame's display list or depth cache after rewinding.
         self.board.real3d = video;
         if self.raster.is_some() {
-            self.raster = Some(crate::raster::Raster::new());
+            self.raster = Some(crate::raster::Raster::at_scale(self.output_scale));
         }
         self.render_frame();
         Ok(())
@@ -1540,20 +1757,37 @@ impl Model3 {
         for (v, a, b) in &self.exceptions {
             s += &format!(" {v:08X}/{a:08X}/{b:08X}");
         }
-        // A rejected instruction: its raw word, so the missing instruction
-        // class in the CPU can be found (not a disassembly of the program).
-        if let Some(&(v, a, b)) = self.exceptions.back() && v & 0xFFFF == crate::ppc::EXC_PROGRAM && b & crate::ppc::PROG_ILLEGAL != 0 {
-            let rom_at = a.wrapping_sub(self.board.rom_base) as usize % self.board.rom.len();
-            if let Some(w) = self.board.rom.get(rom_at..rom_at + 4) {
-                let w = u32::from_be_bytes(w.try_into().unwrap());
-                s += &format!("\nrejected word at {a:08X}: {w:08X} (primary {} extended {})", w >> 26, (w >> 1) & 0x3FF);
-            }
+        // Report the board fault on either execution path. SRR0 may
+        // point into RAM, so indexing the fixed ROM by it is misleading.
+        if let Some(security) = &self.board.security {
+            s += &format!("\nsecurity device: program fingerprint {:016X}, key {}, {} reads, {} undecoded",
+                security.fingerprint, if security.has_key() { "known" } else { "unknown" },
+                security.served, security.unsupported);
         }
+        if self.board.expansion_reads != 0 {
+            s += &format!("\nunimplemented expansion I/O at FE1A0000: {} reads (open bus)",
+                self.board.expansion_reads);
+        }
+        if c.srr1 & crate::ppc::PROG_ILLEGAL != 0 {
+            s += &format!("\nPPC illegal instruction at {:08X}, diagnostic latch {:02X}",
+                c.srr0, self.board.diagnostics);
+        }
+        s += &format!("\nscene completion interrupts {}", self.render_edges);
         let mut hot: Vec<_> = self.hot.iter().collect();
         hot.sort_by(|a, b| b.1.cmp(a.1));
         s += "\nhot pcs:";
         for (pc, n) in hot.iter().take(12) {
             s += &format!(" {pc:08X}x{n}");
+        }
+        if !self.last_misses.is_empty() {
+            s += "\nlast TLB misses (vector, srr0, dmiss, imiss):";
+            for (v, a, d, i) in &self.last_misses {
+                s += &format!(" {v:08X}/{a:08X}/{d:08X}/{i:08X}");
+            }
+            s += "\nthen pcs:";
+            for (pc, msr) in &self.after_last_miss {
+                s += &format!(" {pc:X}/{msr:X}");
+            }
         }
         if let Some(r) = self.miss_regs {
             s += &format!("\nfirst TLB miss: dmiss {:08X} dcmp {:08X} hash1 {:08X} hash2 {:08X} imiss {:08X} icmp {:08X}\nthen pcs:", r[0], r[1], r[2], r[3], r[4], r[5]);
@@ -1666,10 +1900,24 @@ impl Model3 {
         for (ea, cmp, rpa, d) in &self.cpu.tlb_log {
             s += &format!(" {ea:08X}/{cmp:08X}/{rpa:08X}/{}", if *d { 'd' } else { 'i' });
         }
-        s += &format!("\nframe interrupts raised {} taken {} (status bit {}, mask {:02X}, status reads {})",
+        s += &format!("\nframes {} external interrupts taken {} (status bit {}, mask {:02X}, status reads {})",
             self.irq_raised, self.irq_taken, self.vblank_bit, self.board.irq.mask, self.board.irq.reads);
+        if self.board.vbl_unacked | self.board.vbl_seen | self.board.vbl_acked != 0 {
+            s += &format!(
+                "\nframe bit {}: still set at frame start {}, seen by status reads {}, acked {} (ack cycle offsets {:X?})",
+                self.board.vbl_bit,
+                self.board.vbl_unacked,
+                self.board.vbl_seen,
+                self.board.vbl_acked,
+                self.board.vbl_ack_offsets
+            );
+        }
         s += &format!("\nPCI {:?}: CONFIG_ADDR {:08X}, {} data reads, {} data writes",
             self.board.pci.bridge, self.board.pci.addr, self.board.pci.reads, self.board.pci.writes);
+        s += "\ntexture port transfers (src count bank ctrl frame):";
+        for (src, n, bank, ctrl, at) in &self.board.tex_dma {
+            s += &format!(" {src:08X}x{n:X}/{bank:02X}/{ctrl:02X}/f{}", at / 1_100_000);
+        }
         s += &format!("\nDMA transfers {} (last: src dst count):", self.board.dma_count);
         for (a, b, n) in self.board.dma_log.iter() {
             s += &format!(" {a:08X}>{b:08X}x{n:X}");
@@ -1744,6 +1992,72 @@ mod tests {
         assert_eq!(assemble(&chips, truth).unwrap(), image);
         let m = Model3::new(RomSet { program: chips, extra: vec![] }).unwrap();
         (m, truth)
+    }
+
+    #[test]
+    fn host_resolution_survives_state_restore_without_changing_machine_state() {
+        let (mut m, _) = synthetic_board();
+        let state = m.save_state();
+        for scale in [0u8, 2, 3, 4, 255, 1] {
+            m.set_resolution_scale(scale);
+            m.load_state(&state).unwrap();
+            let (p, w, h) = m.framebuffer();
+            let s = usize::from(scale.clamp(1, Model3::MAX_SCALE));
+            assert_eq!((w, h, p.len()), (496*s, 384*s, 496*384*s*s));
+            assert!(m.save_state() == state);
+        }
+    }
+
+    #[test]
+    fn unimplemented_port_is_counted_even_without_tracing() {
+        let mut b = Board::new(vec![0; 8 << 20]);
+        b.tracing = false;
+        assert_eq!(b.read16(0xfe1a_0000), 0);
+        assert_eq!(b.read16(0xfe1b_0000), 0);
+        assert_eq!(b.expansion_reads, 1);
+    }
+
+    #[test]
+    fn keyed_security_device_streams_through_the_bus() {
+        use crate::security::{PORT, STAGING, Security};
+        let mut b = Board::new(vec![0; 8 << 20]);
+        b.tracing = false;
+        b.security = Some(Security::new(Some(0x456789)));
+        for i in 0..32u32 {
+            b.write32(STAGING + 4 * i, u32::from_be_bytes([2 * i as u8, 2 * i as u8 + 1, 0, 0]));
+        }
+        b.write32(PORT + 0x18, 0x0200 << 16);
+        let words: Vec<u32> = (0..3).map(|_| b.read32(PORT + 0x1c)).collect();
+        assert_eq!(words, [0, 0x1e29 << 16, 0x3ee3 << 16]);
+        assert_eq!(b.expansion_reads, 0);
+        // Without a key the port is still the counted open bus.
+        b.security = Some(Security::new(None));
+        assert_eq!(b.read32(PORT + 0x1c), 0);
+        assert_eq!(b.expansion_reads, 1);
+    }
+
+    #[test]
+    fn scene_completion_requires_new_geometry_list_and_command() {
+        let (mut m, _) = synthetic_board();
+        let before = m.scene_writes();
+        m.board.real3d.write(0x98000000, 4, 1);
+        m.board.real3d.write(0x8e000000, 4, 1);
+        m.complete_scene(before);
+        assert_eq!(m.board.video_irq_pending, 0);
+        m.board.real3d.write(0x88000000, 4, 1);
+        m.board.video_irq_enable = 0;
+        m.complete_scene(before);
+        assert_eq!(m.board.video_irq_pending, 0);
+        m.board.video_irq_enable = 2;
+        m.complete_scene(before);
+        m.complete_scene(before);
+        assert_eq!(m.render_edges, 1);
+        assert_eq!(m.board.video_irq_pending, 2);
+        m.board.video_irq_pending = 0;
+        let before = m.scene_writes();
+        m.board.real3d.write(0x88000000, 4, 1);
+        m.complete_scene(before);
+        assert_eq!(m.board.video_irq_pending, 0);
     }
 
     #[test]
@@ -2109,7 +2423,9 @@ mod tests {
             bank[0] = i as u8;
             bank[0x400000..0x400004].copy_from_slice(&[0x12, i as u8, 0x34, 0x56]);
         }
-        for (i, select) in [0xff, 0xfe, 0xfb, 0xfa, 0xfd, 0xfc, 0xf9, 0xf8].into_iter().enumerate() {
+        let line1 = [0xff, 0xfe, 0xfb, 0xfa, 0xfd, 0xfc, 0xf9, 0xf8];
+        let line3 = [0xff, 0xfe, 0xfb, 0xfa, 0xf7, 0xf6, 0xf3, 0xf2];
+        for (i, select) in line1.into_iter().enumerate().chain(line3.into_iter().enumerate()) {
             b.write8(0xfe10_0008, select);
             b.write8(0xfe04_0014, 0);
             assert_eq!(b.read8(0xff00_0000), i as u8);

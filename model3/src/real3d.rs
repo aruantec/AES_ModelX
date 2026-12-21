@@ -53,20 +53,28 @@ impl Capture {
 
     /// A write of `n` bytes (value as the CPU sees it, big-endian).
     pub fn write(&mut self, a: u32, n: usize, v: u64) {
-        for i in 0..n as u32 {
-            let byte = (v >> (8 * (n as u32 - 1 - i))) as u8;
-            let at = a.wrapping_add(i);
-            let page = self.pages.entry(at & !(PAGE - 1)).or_insert_with(|| Box::new([0; 1024]));
-            let w = &mut page[((at & (PAGE - 1)) / 4) as usize];
-            let shift = 8 * (3 - (at & 3));
-            *w = (*w & !(0xFF << shift)) | (byte as u32) << shift;
-        }
+        // Both DMA engines issue aligned words. Look up their page once,
+        // keeping byte merging for narrow and cross-page accesses.
+        let word = if n == 4 && a & 3 == 0 {
+            let page = self.pages.entry(a & !(PAGE - 1)).or_insert_with(|| Box::new([0; 1024]));
+            page[((a & (PAGE - 1)) / 4) as usize] = v as u32;
+            v as u32
+        } else {
+            for i in 0..n as u32 {
+                let byte = (v >> (8 * (n as u32 - 1 - i))) as u8;
+                let at = a.wrapping_add(i);
+                let page = self.pages.entry(at & !(PAGE - 1)).or_insert_with(|| Box::new([0; 1024]));
+                let w = &mut page[((at & (PAGE - 1)) / 4) as usize];
+                let shift = 8 * (3 - (at & 3));
+                *w = (*w & !(0xFF << shift)) | (byte as u32) << shift;
+            }
+            self.word(a & !3)
+        };
         match a >> 24 {
             0x94 => self.note_upload(a, n),
             0x88 => self.place_texture(),
             _ => {}
         }
-        let word = self.word(a & !3);
         let r = self.regions.entry(a >> 24).or_default();
         r.writes += 1;
         r.first.get_or_insert((a, word));

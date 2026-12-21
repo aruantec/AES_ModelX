@@ -23,6 +23,8 @@ pub mod jtag;
 pub mod pci;
 pub mod ppc;
 pub mod real3d;
+pub mod security;
+mod security_tables;
 pub mod texture;
 
 pub use board::{Inputs, Model3, RomSet};

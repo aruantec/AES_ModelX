@@ -207,3 +207,20 @@ are inclusive. The last matching record wins. Steering centers at 128.
 Set MODELX_VIDEO=2581-3300 to also capture those Model 2 frames to a raw
 BGRA file. Each 496 by 384 frame takes 761,856 bytes. At 60 frames per
 second this example starts 43 seconds into the corresponding audio file.
+
+## License
+
+Copyright (c) 2026 aruantec
+
+The original code in this revision is available under the
+[PolyForm Noncommercial License 1.0.0](LICENSE). You can use, modify
+and share it for noncommercial purposes under those terms. Include the
+[license text or its URL](https://polyformproject.org/licenses/noncommercial/1.0.0)
+and any required notices when sharing copies.
+
+For commercial use outside the license, contact [aruantec](https://www.aruantec.com/).
+Earlier releases retain their original terms. Third-party material remains
+under its own licenses.
+
+The [third-party notices](model3/THIRD_PARTY_NOTICES.md) list the BSD-3-Clause material
+and the notices to include when redistributing it.
