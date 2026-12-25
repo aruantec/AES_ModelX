@@ -19,14 +19,51 @@ fn number(name: &str) -> Option<u32> {
         .ok()
 }
 
+/// The digital music board's program and its four track chips in order.
+fn music(extra: &[(String, Vec<u8>)]) -> Option<(&[u8], Vec<&(String, Vec<u8>)>)> {
+    // Some sets write the later board's sockets as ".ic18".
+    let at = |name: &str| {
+        let end = name.rsplit('.').next()?;
+        end.strip_prefix("ic").unwrap_or(end).parse::<u32>().ok()
+    };
+    let (_, program) = extra
+        .iter()
+        .find(|(n, b)| b.len() == 0x20000 && n.starts_with("ep") && at(n) == Some(2))?;
+    // Early board: 57 to 60. Later board: 18, 20, 22 and 24, which the
+    // sample chips use as well. The part numbers follow one another.
+    for (first, step, size) in [(57, 1, 0x200000), (18, 2, 0x400000)] {
+        let chip = |i: u32, part| {
+            extra.iter().find(|(n, b)| {
+                b.len() == size && at(n) == Some(first + step * i) && number(n) == Some(part)
+            })
+        };
+        for (name, _) in extra
+            .iter()
+            .filter(|(n, b)| b.len() == size && at(n) == Some(first))
+        {
+            let part = number(name)?;
+            if let Some(chips) = (0..4).map(|i| chip(i, part + i)).collect() {
+                return Some((program, chips));
+            }
+        }
+    }
+    None
+}
+
 fn samples(extra: &[(String, Vec<u8>)]) -> Vec<u8> {
     // The sample sockets use either four consecutive positions, or
     // two alternate ones. Exclude the smaller graphics chips and separate
     // digital music board. For overlapping socket numbers prefer the
     // contiguous set of sample part numbers.
+    let tracks: Vec<&str> = music(extra)
+        .into_iter()
+        .flat_map(|m| m.1)
+        .map(|c| c.0.as_str())
+        .collect();
     let chips = |pos| {
         extra
             .iter()
+            .filter(|(n, _)| !tracks.contains(&n.as_str()))
             .filter(move |(n, b)| socket(n) == Some(pos) && b.len() == 0x400000)
     };
     let stride = if chips(23).next().is_some() { 1 } else { 2 };
@@ -58,7 +95,15 @@ impl Audio {
         else {
             return Ok(None);
         };
-        let cpu = Sound::new(program.clone(), samples(extra), true)?;
+        let mut cpu = Sound::new(program.clone(), samples(extra), true)?;
+        if let Some((program, chips)) = music(extra) {
+            let mut program = program.to_vec();
+            // The later board's 16-bit CPU has its program ROM byte-swapped.
+            if chips[0].1.len() == 0x400000 {
+                program.chunks_exact_mut(2).for_each(|w| w.swap(0, 1));
+            }
+            cpu.add_music(program, chips.iter().flat_map(|c| &c.1).copied().collect())?;
+        }
         Ok(Some(Self {
             cpu,
             pcm: Vec::new(),
@@ -112,5 +157,46 @@ mod tests {
         ];
         let buf = samples(&chips);
         assert_eq!((buf.len(), buf[0], buf[0x400000]), (0x800000, 2, 3));
+        assert!(music(&chips).is_none());
+    }
+    #[test]
+    fn the_music_board_keeps_its_chips_out_of_the_samples() {
+        // Star Wars Trilogy's sockets: 22 and 24 exist on both boards.
+        let chip = |name: &str, fill| (name.to_string(), vec![fill; 0x400000]);
+        let mut chips = vec![
+            chip("mpr-377.22", 3),
+            chip("mpr-378.24", 4),
+            chip("mpr-375.18", 1),
+            chip("mpr-376.20", 2),
+        ];
+        chips.extend([
+            chip("mpr-355.22", 5),
+            chip("mpr-357.24", 6),
+            ("epr-384.2".into(), vec![9; 0x20000]),
+        ]);
+        let (program, tracks) = music(&chips).unwrap();
+        assert_eq!(program[0], 9);
+        assert_eq!(
+            tracks.iter().map(|c| c.1[0]).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        let pcm = samples(&chips);
+        assert_eq!((pcm.len(), pcm[0], pcm[0x400000]), (0x800000, 5, 6));
+        // Daytona USA 2 names the sockets ".ic18"; Scud Race has four of
+        // half the size at 57.
+        let early = (0..4)
+            .map(|n| {
+                (
+                    format!("mpr-{}.{}", 603 + n, 57 + n),
+                    vec![n as u8; 0x200000],
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut early = [early, vec![("epr-612.2".to_string(), vec![0; 0x20000])]].concat();
+        assert_eq!(music(&early).unwrap().1.len(), 4);
+        early.remove(2);
+        assert!(music(&early).is_none());
+        chips.iter_mut().for_each(|c| c.0 = c.0.replace('.', ".ic"));
+        assert!(music(&chips).is_some());
     }
 }

@@ -43,6 +43,10 @@ impl Controller {
         }
         out
     }
+    /// An interrupt whose cause (DSTAT) the program has not read.
+    pub fn waiting(&self) -> bool {
+        self.regs[DSTAT] != 0
+    }
     pub fn write(&mut self, offset: usize, n: usize, v: u64, clock: u64) {
         for j in 0..n {
             let i = offset + j;
@@ -147,7 +151,7 @@ impl Board {
                 .scsi
                 .last_transfer
                 .map_or(0, |(_, _, n)| (n as u64).div_ceil(4));
-            self.dma_at = self.serial_cycle.saturating_add(200 + words);
+            self.dma_at = self.serial_cycle + self.bus_cycles(200 + words);
         } else {
             self.scsi.next = self.serial_cycle.saturating_add(8);
         }
@@ -240,6 +244,29 @@ mod tests {
         b.advance_serial(225);
         assert!(!b.irq_line());
         assert_eq!(b.read8(0xc000000c), 0x88);
+    }
+    #[test]
+    fn a_late_acknowledge_does_not_lose_the_next_completion() {
+        // Scud Race restarts the chip and reads the interrupt status of the
+        // transfer before only when the new one is already done.
+        let mut b = Board::new(vec![0; 2 << 20]);
+        b.irq.mask = b.dma_irq;
+        b.ram[..4].copy_from_slice(&0xc0000040_u32.to_le_bytes());
+        b.ram[4..8].copy_from_slice(&0x100_u32.to_le_bytes());
+        b.ram[8..12].copy_from_slice(&0x200_u32.to_le_bytes());
+        b.write32(0xc000002c, 0);
+        b.write8(0xc000003b, 0x14);
+        b.advance_serial(8);
+        b.advance_serial(224);
+        assert_eq!(b.read8(0xf0100018), b.dma_irq);
+        assert!(!b.irq_line());
+        b.advance_serial(424);
+        assert!(b.irq_line(), "still unread at the chip");
+        // Once the program has read the chip there is nothing to repeat.
+        assert_eq!(b.read8(0xf0100018), b.dma_irq);
+        assert_eq!(b.read8(0xc000000c), 0x88);
+        b.advance_serial(900);
+        assert!(!b.irq_line());
     }
     #[test]
     fn pci_single_step_moves_bytes_then_acknowledges_interrupt() {

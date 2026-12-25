@@ -26,6 +26,7 @@ impl Capture {
         out.extend(h0.to_le_bytes());
         out.extend(h1.to_le_bytes());
         self.textures.save(out);
+        self.textures.save_small(out);
     }
 
     pub(crate) fn restore_pages(input: &[u8]) -> Result<(Self, &[u8]), String> {
@@ -66,7 +67,8 @@ impl Capture {
             1 => Some((word(1), word(5))),
             _ => return Err("Invalid texture upload state".into()),
         };
-        let (textures, rest) = crate::texture::Textures::restore(rest)?;
+        let (mut textures, rest) = crate::texture::Textures::restore(rest)?;
+        let rest = textures.restore_small(rest)?;
         next.textures = textures;
         Ok((next, rest))
     }

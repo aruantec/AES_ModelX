@@ -9,17 +9,27 @@ The Systems filter and cover search operate independently of the loader.
 A title in the library or a successful board reset does not imply playability.
 
 The embedded session displays a startup message until the board produces
-a nonuniform frame. Press Esc to leave a stalled game. Model 1 and Model 3
-remain at bring-up stage. Other Model 2 games can show menus, incomplete
+a nonuniform frame. Press Esc to leave a stalled game. Model 1
+remains at bring-up stage. Other Model 2 games can show menus, incomplete
 scenes, board errors or blank screens. Motor Raid is the only title with
 a verified two-lap replay.
 
-## Model 3 diagnostics
+## Model 3
 
-The driving cabinets can display their own 2D diagnostics while the
-Real3D board is still receiving data. A transfer count measures traffic.
-Check the picture, response to controls and stereo samples separately.
-External cabinet linking and digital music playback remain incomplete.
+`vf3`, `scuda`, `scudp`, `scudplusa`, `dayto2pe` and `swtrilgy` run from
+startup through their attract sequence into play, with sound effects. The
+sets with a digital music board play its tracks too. These checks used
+scripted inputs over the first minutes of each game. External cabinet
+linking is incomplete.
+
+Star Wars Trilogy and Daytona USA 2 Power Edition have a security device.
+Each needs its key: an entry whose name ends in `.key` inside the ZIP, or a
+file next to it with the same name, such as `swtrilgy.key` for
+`swtrilgy.zip`. It holds eight hexadecimal digits.
+
+The left stick or the directional pad moves the Star Wars Trilogy lever.
+Holding Start while choosing with the accelerator is the games' own code
+for time attack and mirrored courses.
 
 On Model 3 in AES, hold the left shoulder and tap Select for Service,
 or hold the right shoulder and tap Select for Test. Hold both shoulders
@@ -36,14 +46,7 @@ the accelerator and the left trigger for the brake.
 
 This procedure reached a race in the AES embedded worker with the
 `scuda`, `scudp` and `scudplusa` archives. For merged sets the check
-covers only the default CPU program group. The `vf3` run reached Stage 1.
-These runs used scripted controller contacts and had stereo mixer output.
-The texture pass adds surface detail but the race sky is black, some
-materials are incorrect and fighters have noisy dark patches. These short
-checks used simulated inputs. No full race or physical pad was verified.
-`dayto2pe` repeats cabinet startup after the graphics transfer. Its short
-coin sound does not establish race audio. `swtrilgy` has no visible output
-yet. The video TAP line in the board report counts completed data (DR)
+covers only the default CPU program group. The video TAP line in the board report counts completed data (DR)
 and instruction (IR) scans and lists the first eight scan lengths.
 New checkpoints preserve a scan in progress. Older files use reset scan
 state because those snapshots did not record the serial pins.

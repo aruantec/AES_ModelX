@@ -69,6 +69,20 @@ impl Transform {
             origin: self.point(local.origin),
         }
     }
+    /// Matrix 0 of a view turns the title's own axes into the board's, which
+    /// are forward, right and down. Most titles look along their negative z
+    /// axis and Star Wars Trilogy along its positive one, so the camera (x
+    /// right, y up, z backward) has to start from what the view supplies.
+    fn camera(bus: &Capture, at: u32) -> Self {
+        let turn = |[forward, right, down]: [f32; 3]| [right, -down, -forward];
+        match Self::matrix(bus, at) {
+            Some(m) if m.axes.iter().all(|a| a.iter().any(|v| *v != 0.)) => Self {
+                axes: m.axes.map(turn),
+                origin: turn(m.origin),
+            },
+            _ => Self::default(),
+        }
+    }
     fn matrix(bus: &Capture, at: u32) -> Option<Self> {
         let mut v = [0.; 12];
         for (i, d) in v.iter_mut().enumerate() {
@@ -243,7 +257,15 @@ pub fn walk(bus: &Capture, format: Format, visit: impl FnMut(Instance)) -> Stats
         walk.matrices = word(bus, v + 22).unwrap_or(0) & ADDRESS;
         walk.projection =
             std::array::from_fn(|i| f32::from_bits(word(bus, v + 8 + i as u32).unwrap_or(0)));
-        walk.resolve(root, Parent::default(), 0);
+        let transform = Transform::camera(bus, walk.matrices);
+        walk.resolve(
+            root,
+            Parent {
+                transform,
+                ..Parent::default()
+            },
+            0,
+        );
         if next == 0 || next == END {
             break;
         }
@@ -297,6 +319,24 @@ mod tests {
             assert_eq!(stats.invalid + stats.unsupported, 0);
             assert!(!stats.truncated);
         }
+    }
+    #[test]
+    fn matrix_zero_says_where_a_view_looks() {
+        for (forward, point) in [(-1f32, [5., 6., -7.]), (1., [5., 6., 7.])] {
+            let mut bus = Capture::default();
+            // Rows of the board's forward, right and down after the origin.
+            let m = [0., 0., 0., 0., 0., forward, 1., 0., 0., 0., -1., 0.];
+            for (i, v) in m.into_iter().enumerate() {
+                put(&mut bus, HIGH, 0x1000 + i as u32, v.to_bits());
+            }
+            let t = Transform::camera(&bus, SECOND + 0x1000);
+            assert_eq!(t.point(point), [5., 6., -7.]);
+        }
+        // Nothing there yet: the usual axes.
+        assert_eq!(
+            Transform::camera(&Capture::default(), SECOND).point([1., 2., 3.]),
+            [1., 2., 3.]
+        );
     }
     #[test]
     fn partial_transfers_out_of_range_and_recursion_are_bounded() {

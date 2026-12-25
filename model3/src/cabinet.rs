@@ -1,7 +1,8 @@
 //! Active-low cabinet contacts and the sequential analog port.
-//! The low bit of the common port is reserved for the serial EEPROM.
-//! Start is observed on bit 4. Button ordering and ADC wiring depend on
-//! the harness and remain provisional until checked on the I/O test page.
+//! Common port, measured in all games: bits 0 and 1 are the coin switches,
+//! bit 2 the test button, bit 3 service, bits 4 and 5 the start buttons.
+//! (Bits 6 and 7 are a second panel's service or test button, depending on
+//! the game.) Button ordering and ADC wiring depend on the harness.
 use crate::Inputs;
 
 /// The player byte's direction pairs run the other way round: our Up,
@@ -20,7 +21,14 @@ fn directions(pad: u32) -> u8 {
 pub struct Cabinet {
     pub channel: u8,
     pub axes: [u8; 8],
+    /// The cabinet has a force feedback lever (Star Wars Trilogy).
+    pub lever: bool,
 }
+
+/// What the lever's controller answers on the second player's port when it
+/// is ready. Measured: of all 256 values only this one ends the program's
+/// "wait setup this feedback lever" and makes it send force commands.
+const LEVER_READY: u8 = 0xcb;
 
 impl Cabinet {
     pub fn sample(&mut self, players: &[Inputs; 2]) -> [u8; 3] {
@@ -30,7 +38,7 @@ impl Cabinet {
         for (i, pad) in players.iter().enumerate() {
             let pad = pad.digital;
             if pad & 1 != 0 {
-                common &= !(0x40 << i);
+                common &= !(1 << i);
             }
             if pad & 2 != 0 {
                 common &= !(0x10 << i);
@@ -54,6 +62,12 @@ impl Cabinet {
             second.analog[4],
             second.analog[1],
         ];
+        if self.lever {
+            switches[1] = LEVER_READY;
+            // Up and down come first. Measured with the aiming mark: channel 0
+            // moves it from top to bottom, channel 1 from left to right.
+            (self.axes[0], self.axes[1]) = (first.analog[1], first.analog[0]);
+        }
         switches
     }
     pub fn read(&mut self) -> u8 {
@@ -74,7 +88,7 @@ mod tests {
         players[0].analog = [149, 128, 128, 128, 22, 224, 0, 0];
         players[1].digital = 1;
         // Right (bit 7) is wired to the cabinet's Left contact (bit 6).
-        assert_eq!(cabinet.sample(&players), [0xbe, 0xff, 0x6f]);
+        assert_eq!(cabinet.sample(&players), [0xbe, 0xff, 0xed]);
         assert_eq!(
             [cabinet.read(), cabinet.read(), cabinet.read()],
             [149, 224, 22]
@@ -82,6 +96,17 @@ mod tests {
         cabinet.channel = 7;
         assert_eq!([cabinet.read(), cabinet.read()], [0, 149]);
         assert_eq!(cabinet.sample(&[Inputs::default(); 2]), [255; 3]);
+    }
+    #[test]
+    fn a_feedback_lever_answers_on_the_second_port() {
+        let mut cabinet = Cabinet {
+            lever: true,
+            ..Cabinet::default()
+        };
+        let mut players = [Inputs::default(); 2];
+        players[0].analog = [10, 200, 0, 0, 0, 0, 0, 0];
+        assert_eq!(cabinet.sample(&players)[1], LEVER_READY);
+        assert_eq!([cabinet.read(), cabinet.read()], [200, 10]);
     }
     #[test]
     fn direction_pairs_reach_the_cabinet_reversed() {

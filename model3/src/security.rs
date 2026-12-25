@@ -306,6 +306,13 @@ impl Security {
 
     /// A 32-bit CPU read; the halfword is returned in the upper half.
     pub fn read(&mut self, a: u32) -> u32 {
+        if a >> 16 == STAGING >> 16 {
+            // The RAM reads back: Star Wars Trilogy writes 1234 to it and
+            // reports "check ram failed" when it finds something else. The
+            // lower half is not connected; its level is an assumption.
+            let i = (a & 0xffff) as usize / 4 % STAGING_WORDS;
+            return u32::from(self.staging[i]) << 16 | 0xffff;
+        }
         if a & 0xffff != 0x1c || a >> 16 != PORT >> 16 || self.key.is_none() {
             return 0;
         }
@@ -324,6 +331,16 @@ impl Security {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_staging_ram_reads_back_with_or_without_a_key() {
+        for key in [None, Some(1)] {
+            let mut device = Security::new(key);
+            device.write(STAGING + 8, 0x1234_ffff);
+            assert_eq!(device.read(STAGING + 8) >> 16, 0x1234);
+            assert_eq!(device.read(STAGING + 4) >> 16, 0);
+        }
+    }
 
     // The same synthetic vector as AruanGEN's NAOMI port test: input
     // halfwords 0x0001, 0x0203, ..., key 0x456789, sequence 2.

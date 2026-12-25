@@ -90,6 +90,9 @@ pub struct Set {
     file: zip::ZipArchive<File>,
     pub chips: Vec<Chip>,
     pub board: Option<Board>,
+    /// The security key from a file next to the set, for sets without one.
+    #[cfg_attr(not(feature = "model3"), allow(dead_code))]
+    pub(crate) key: Option<Vec<u8>>,
 }
 impl Set {
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -119,7 +122,17 @@ impl Set {
             })
         }
         let board = identify(&chips.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
-        Ok(Self { file, chips, board })
+        // `name.key` beside `name.zip`. A key has 4 bytes or a few digits.
+        let key = path.with_extension("key");
+        let small =
+            std::fs::metadata(&key).is_ok_and(|m| m.is_file() && (4..=64).contains(&m.len()));
+        let key = small.then(|| std::fs::read(&key).ok()).flatten();
+        Ok(Self {
+            file,
+            chips,
+            board,
+            key,
+        })
     }
     pub fn read(&mut self, chip: usize) -> Result<Vec<u8>, String> {
         let info = self.chips.get(chip).ok_or("Unknown socket")?;
@@ -350,6 +363,28 @@ pub fn interleave(chips: &[&[u8]], swap: bool) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_key_can_lie_next_to_the_set() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("modelx-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("board.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        zip.start_file("ep-1.1", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&[1; 16]).unwrap();
+        zip.finish().unwrap();
+        assert_eq!(Set::open(&path).unwrap().key, None);
+        std::fs::write(dir.join("board.key"), "0011AAFF").unwrap();
+        assert_eq!(
+            Set::open(&path).unwrap().key.as_deref(),
+            Some(&b"0011AAFF"[..])
+        );
+        // Anything longer is some other file.
+        std::fs::write(dir.join("board.key"), [b'0'; 65]).unwrap();
+        assert_eq!(Set::open(&path).unwrap().key, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn wide_bus() {
         let a = &[1, 2, 3, 4][..];

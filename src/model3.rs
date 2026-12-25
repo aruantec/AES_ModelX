@@ -35,6 +35,11 @@ pub fn roms(set: &mut Set, revision: usize, include_extra: bool) -> Result<RomSe
             }
             extra.push((name, set.read(i)?));
         }
+        if let Some(key) = &set.key
+            && !extra.iter().any(|(name, _)| name.ends_with(".key"))
+        {
+            extra.push(("set.key".into(), key.clone()));
+        }
     }
     Ok(RomSet { program, extra })
 }

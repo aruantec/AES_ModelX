@@ -35,6 +35,7 @@ pub const SHEET_H: usize = 2048;
 /// Each page is 2048 x 1024; page 1 is stored below page 0.
 const PAGE_H: usize = 1024;
 const BLOCK: usize = 32;
+const SMALL: &[u8; 4] = b"MIP1";
 const BLOCKS_X: usize = SHEET_W / BLOCK;
 const BLOCKS: usize = BLOCKS_X * (SHEET_H / BLOCK);
 
@@ -49,19 +50,22 @@ pub struct Upload {
 }
 
 impl Upload {
-    /// Parses the two header words (device byte order).
-    pub fn parse(word0: u32, word1: u32) -> Option<Self> {
-        // Only the texture kind is understood (the 0x080C kind carries 256
-        // words of another table).
-        if word0 & 0xFF != 0x5C {
+    /// Parses the second header word (device byte order).
+    pub fn parse(word1: u32) -> Option<Self> {
+        // The first word tells the length (word count times 8, plus 4).
+        // Textures have these bits in the second; the other kind seen, with
+        // 0x80000000 there, carries 256 words of another table.
+        if word1 >> 21 != 7 {
             return None;
         }
         let page = (word1 >> 20 & 1) as usize;
         let up = Self {
             x: (word1 & 0x3F) as usize * 32,
             y: page * PAGE_H + (word1 >> 7 & 0x1F) as usize * 32,
-            width: 32 << (word1 >> 14 & 3),
-            height: 32 << (word1 >> 12 & 3),
+            // Bits 12 and 13 are set in every upload seen; the distance between
+            // pictures in the ROM fits a height from bits 17 to 19.
+            width: 32 << (word1 >> 14 & 7),
+            height: 32 << (word1 >> 17 & 7),
             mipmaps: word1 & 0x40 != 0,
         };
         (up.x + up.width <= SHEET_W && up.y + up.height <= (page + 1) * PAGE_H).then_some(up)
@@ -84,9 +88,15 @@ pub fn untile(i: usize, width: usize) -> (usize, usize) {
     (x, y)
 }
 
+/// Level 0 and the seven smaller copies, 256 x 256 down to 2 x 2.
+pub const LEVELS: usize = 8;
+
 #[derive(Clone)]
 pub struct Textures {
     texels: Vec<u16>,
+    /// The smaller copies, each a sheet of half the size of the one before.
+    /// Uploads bring them along; they are rebuilt from level 0 after a load.
+    small: Vec<Vec<u16>>,
     /// 32 x 32 blocks that hold uploaded texels (for savestates).
     used: Vec<bool>,
     /// Bumped by every upload placed.
@@ -95,7 +105,8 @@ pub struct Textures {
 
 impl Default for Textures {
     fn default() -> Self {
-        Self { texels: vec![0; SHEET_W * SHEET_H], used: vec![false; BLOCKS], generation: 0 }
+        let small = (1..LEVELS).map(|n| vec![0; (SHEET_W >> n) * (SHEET_H >> n)]).collect();
+        Self { texels: vec![0; SHEET_W * SHEET_H], small, used: vec![false; BLOCKS], generation: 0 }
     }
 }
 
@@ -103,11 +114,37 @@ impl Textures {
     /// Places an upload's first level; `word(n)` is data word n (0 = the
     /// first word after the header), in the device's byte order.
     pub fn place(&mut self, up: &Upload, word: impl Fn(usize) -> u32) {
-        for n in 0..up.level0_words() {
-            let w = word(n);
-            for (half, texel) in [(0, (w >> 16) as u16), (1, w as u16)] {
-                let (x, y) = untile(2 * n + half, up.width);
-                self.texels[(up.y + y) * SHEET_W + up.x + x] = texel;
+        // Texel `i` of the stream: two in a word, the first on top.
+        let data = |i: usize| (word(i / 2) >> (16 * (!i & 1))) as u16;
+        for i in 0..up.width * up.height {
+            let (x, y) = untile(i, up.width);
+            self.texels[(up.y + y) * SHEET_W + up.x + x] = data(i);
+        }
+        let mut first = up.width * up.height;
+        for (n, sheet) in self.small.iter_mut().enumerate().map(|(i, s)| (i + 1, s)) {
+            let (width, height) = (up.width >> n, up.height >> n);
+            if width < 2 || height < 2 {
+                break;
+            }
+            let (x0, y0, stride) = (up.x >> n, up.y >> n, SHEET_W >> n);
+            if up.mipmaps {
+                for i in 0..width * height {
+                    let (x, y) = if width >= 8 && height >= 8 {
+                        untile(i, width)
+                    } else {
+                        // Smaller than a tile. The order is an assumption; few pixels show it.
+                        (i % width, i / width)
+                    };
+                    sheet[(y0 + y) * stride + x0 + x] = data(first + i);
+                }
+                first += width * height;
+            } else {
+                // No copies: take every second texel, which is right for any format.
+                for y in 0..height {
+                    for x in 0..width {
+                        sheet[(y0 + y) * stride + x0 + x] = self.texels[((up.y + (y << n)) * SHEET_W) + up.x + (x << n)];
+                    }
+                }
             }
         }
         for by in up.y / BLOCK..(up.y + up.height).div_ceil(BLOCK) {
@@ -123,6 +160,28 @@ impl Textures {
         self.texels[y * SHEET_W + x]
     }
 
+    /// One level's texels and its row length.
+    #[inline]
+    pub fn level(&self, n: usize) -> (&[u16], usize) {
+        if n == 0 { (&self.texels, SHEET_W) } else { (&self.small[n - 1], SHEET_W >> n) }
+    }
+
+    /// Fills the smaller copies of the used blocks from level 0.
+    fn rebuild_small(&mut self) {
+        for b in (0..BLOCKS).filter(|&b| self.used[b]) {
+            let (x0, y0) = (b % BLOCKS_X * BLOCK, b / BLOCKS_X * BLOCK);
+            for (i, sheet) in self.small.iter_mut().enumerate() {
+                let n = i + 1;
+                for y in 0..BLOCK >> n {
+                    for x in 0..BLOCK >> n {
+                        sheet[((y0 >> n) + y) * (SHEET_W >> n) + (x0 >> n) + x] =
+                            self.texels[(y0 + (y << n)) * SHEET_W + x0 + (x << n)];
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn save(&self, out: &mut Vec<u8>) {
         let used: Vec<usize> = (0..BLOCKS).filter(|&b| self.used[b]).collect();
         out.extend((used.len() as u32).to_le_bytes());
@@ -135,6 +194,51 @@ impl Textures {
                 }
             }
         }
+    }
+
+    /// The smaller copies as an optional block after the texels.
+    pub(crate) fn save_small(&self, out: &mut Vec<u8>) {
+        out.extend(SMALL);
+        for b in (0..BLOCKS).filter(|&b| self.used[b]) {
+            for (i, sheet) in self.small.iter().take(5).enumerate() {
+                for at in Self::small_block(b, i + 1) {
+                    out.extend(sheet[at].to_le_bytes());
+                }
+            }
+        }
+        for t in self.small[5..].iter().flatten() {
+            out.extend(t.to_le_bytes());
+        }
+    }
+
+    /// Texel positions of a 32 x 32 block in copy `n` (1 to 5).
+    fn small_block(b: usize, n: usize) -> impl Iterator<Item = usize> {
+        let (x0, y0) = (b % BLOCKS_X * BLOCK >> n, b / BLOCKS_X * BLOCK >> n);
+        let (side, stride) = (BLOCK >> n, SHEET_W >> n);
+        (0..side * side).map(move |i| (y0 + i / side) * stride + x0 + i % side)
+    }
+
+    /// States from before the copies were kept do not have the block.
+    pub(crate) fn restore_small<'a>(&mut self, input: &'a [u8]) -> Result<&'a [u8], String> {
+        let Some(mut rest) = input.strip_prefix(SMALL) else {
+            return Ok(input);
+        };
+        let mut next = || {
+            let (v, tail) = rest.split_first_chunk::<2>().ok_or("Truncated texture copies")?;
+            rest = tail;
+            Ok::<_, String>(u16::from_le_bytes(*v))
+        };
+        for b in (0..BLOCKS).filter(|&b| self.used[b]) {
+            for (i, sheet) in self.small.iter_mut().take(5).enumerate() {
+                for at in Self::small_block(b, i + 1) {
+                    sheet[at] = next()?;
+                }
+            }
+        }
+        for t in self.small[5..].iter_mut().flatten() {
+            *t = next()?;
+        }
+        Ok(rest)
     }
 
     pub(crate) fn restore(input: &[u8]) -> Result<(Self, &[u8]), String> {
@@ -158,6 +262,7 @@ impl Textures {
                 t.texels[(y0 + i / BLOCK) * SHEET_W + x0 + i % BLOCK] = u16::from_le_bytes([px[0], px[1]]);
             }
         }
+        t.rebuild_small();
         Ok((t, rest))
     }
 }
@@ -188,6 +293,12 @@ pub struct Binding {
     pub contour: bool,
     /// Texels per unit of the vertex texture coordinates.
     pub uv_scale: f32,
+    /// Every second repeat runs backwards, across and down.
+    pub mirror: [bool; 2],
+    /// Filtering reaches over the edge to the next repeat, across and down.
+    pub repeat: [bool; 2],
+    /// Smallest copy that still holds this texture.
+    levels: u32,
 }
 
 /// Fraction bits of the vertex texture coordinates: header word 1 bit 6
@@ -224,31 +335,109 @@ impl Binding {
         let contour = h[6] >> 31 != 0;
         let (fine, coarse) = uv_bits();
         let uv_scale = 1.0 / (1u32 << if h[1] & 0x40 != 0 { coarse } else { fine }) as f32;
-        (width <= SHEET_W && height <= PAGE_H).then_some(Self { x, y, width, height, format, contour, uv_scale })
+        (width <= SHEET_W && height <= PAGE_H).then_some(Self {
+            x,
+            y,
+            width,
+            height,
+            format,
+            contour,
+            uv_scale,
+            mirror: [h[2] & 2 != 0, h[2] & 1 != 0],
+            repeat: [h[3] & 0x80 != 0, h[3] & 0x40 != 0],
+            levels: (width.min(height).trailing_zeros() - 1).min(LEVELS as u32 - 1),
+        })
     }
 
-    /// The texel for vertex texture coordinates (wrapping).
-    #[inline]
-    pub fn sample(&self, tex: &Textures, u: f32, v: f32) -> u16 {
-        // Hardware texture sizes are powers of two. Masking the signed
-        // texel index also wraps negative coordinates across the seam.
-        let wrap = |v: f32, size: usize| {
-            let at = (v * self.uv_scale).floor() as i64;
-            if size.is_power_of_two() {
-                at as usize & (size - 1)
-            } else {
-                at.rem_euclid(size as i64) as usize
+    /// The column or row in the sheet for texel `i` of a copy with `size` texels.
+    #[inline(always)]
+    fn place(i: i32, size: i32, mirror: bool) -> usize {
+        let at = i & (size - 1);
+        (if mirror && i & size != 0 { size - 1 - at } else { at }) as usize
+    }
+
+    /// Four texels around a point, in 16-bit lanes: red, green, blue, alpha.
+    /// Cut out texels count as nothing, so that they do not darken an edge.
+    #[inline(always)]
+    fn smooth(&self, tex: &Textures, u: f32, v: f32, level: u32) -> u64 {
+        let (texels, stride) = tex.level(level as usize);
+        let k = 256. / (1u32 << level) as f32;
+        // Saturating: coordinates come from guest memory.
+        let at = [(u * k - 128.).floor() as i32, (v * k - 128.).floor() as i32];
+        let size = [(self.width >> level) as i32, (self.height >> level) as i32];
+        let mut near = [[0usize; 2]; 2];
+        for i in 0..2 {
+            let a = at[i] >> 8;
+            let mut b = a + 1;
+            let mut a2 = a;
+            if !self.repeat[i] {
+                // Stay in the repeat that the point itself is in.
+                let own = (at[i].wrapping_add(128)) >> 8 & !(size[i] - 1);
+                a2 = a.max(own);
+                b = b.min(own + size[i] - 1);
             }
-        };
-        let tx = wrap(u, self.width);
-        let ty = wrap(v, self.height);
-        tex.texel((self.x + tx) % SHEET_W, (self.y + ty) % SHEET_H)
+            near[i] = [Self::place(a2, size[i], self.mirror[i]), Self::place(b, size[i], self.mirror[i])];
+        }
+        let [fu, fv] = at.map(|a| (a & 255) as u64);
+        let both = fu * fv >> 8;
+        let weights = [256 - fu - fv + both, fu - both, fv - both, both];
+        let (x0, y0) = (self.x >> level, self.y >> level);
+        let mut sum = 0;
+        for (n, w) in weights.into_iter().enumerate() {
+            let x = (x0 + near[0][n & 1]) & (stride - 1);
+            let y = (y0 + near[1][n >> 1]) & ((SHEET_H >> level) - 1);
+            let t = texels[y * stride + x];
+            sum += self.lanes(t) * w;
+        }
+        sum >> 8 & 0x00ff_00ff_00ff_00ff
+    }
+
+    /// The color at a point (texels from the texture's corner) for a level
+    /// of detail in 256ths: red, green, blue and coverage. None: cut out.
+    #[inline]
+    pub fn sample(&self, tex: &Textures, u: f32, v: f32, detail: i32) -> Option<[u32; 4]> {
+        let detail = detail.clamp(0, (self.levels * 256) as i32) as u32;
+        let (level, part) = (detail >> 8, (detail & 255) as u64);
+        let mut c = self.smooth(tex, u, v, level);
+        if part != 0 {
+            let far = self.smooth(tex, u, v, level + 1);
+            c = (c * (256 - part) + far * part) >> 8 & 0x00ff_00ff_00ff_00ff;
+        }
+        let [r, g, b, a] = [48, 32, 16, 0].map(|s| (c >> s) as u32 & 255);
+        if self.contour {
+            if a < 128 {
+                return None;
+            }
+            let full = |c: u32| (c * 255 / a).min(255);
+            let alpha = if self.has_alpha() { a } else { 255 };
+            return Some([full(r), full(g), full(b), alpha]);
+        }
+        Some([r, g, b, a])
     }
 }
 
 impl Binding {
+    /// A texel spread over 16-bit lanes (see `smooth`).
+    #[inline(always)]
+    fn lanes(&self, t: u16) -> u64 {
+        let t = t as u64;
+        match self.format {
+            Format::Rgb1555 => {
+                if self.contour && t & 0x8000 != 0 {
+                    return 0;
+                }
+                let c = (t & 0x7c00) << 38 | (t & 0x3e0) << 27 | (t & 0x1f) << 16;
+                (c * 33 >> 2) & 0x00ff_00ff_00ff_0000 | 255
+            }
+            Format::Rgba4444 => {
+                ((t & 0xf000) << 36 | (t & 0xf00) << 24 | (t & 0xf0) << 12 | t & 15) * 17
+            }
+            Format::Nibble(shift) => 0x00ff_00ff_00ff_0000 | (t >> shift & 15) * 17,
+        }
+    }
+
     /// A texel as 8-bit red, green, blue and alpha (0 = not drawn).
-    #[inline]
+    #[cfg(test)]
     pub fn rgba(&self, t: u16) -> ([u32; 3], u32) {
         match self.format {
             Format::Rgb1555 => (rgb(t), if self.contour && t & 0x8000 != 0 { 0 } else { 255 }),
@@ -289,12 +478,18 @@ mod tests {
 
     #[test]
     fn upload_headers_place_textures_on_both_pages() {
-        let a = Upload::parse(0x0005_555C, 0x00E6_F040).unwrap();
+        let a = Upload::parse(0x00E6_F040).unwrap();
         assert_eq!(a, Upload { x: 0, y: 0, width: 256, height: 256, mipmaps: true });
-        let b = Upload::parse(0x0005_555C, 0x00F6_FC58).unwrap();
+        let b = Upload::parse(0x00F6_FC58).unwrap();
         assert_eq!((b.x, b.y), (24 * 32, PAGE_H + 24 * 32));
         assert_eq!(a.level0_words(), 32768);
-        assert!(Upload::parse(0x0000_080C, 0x8000_0000).is_none());
+        // Measured in Star Wars Trilogy: 128 x 128 pictures lie 0x2AAC words
+        // apart in the ROM, and sizes need not be square.
+        let c = Upload::parse(0x00E4_B664).unwrap();
+        assert_eq!((c.x, c.y, c.width, c.height), (1152, 384, 128, 128));
+        let d = Upload::parse(0x00F2_B460).unwrap();
+        assert_eq!((d.y, d.width, d.height), (PAGE_H + 8 * 32, 128, 64));
+        assert!(Upload::parse(0x8000_0000).is_none());
     }
 
     #[test]
@@ -310,24 +505,32 @@ mod tests {
     #[test]
     fn placed_texels_sample_with_wrapping_and_survive_a_save() {
         let mut t = Textures::default();
-        let up = Upload::parse(0x0005_555C, 0x0010_0041).unwrap(); // 32 x 32 at (32, 1024)
+        let up = Upload::parse(0x00F0_0041).unwrap(); // 32 x 32 at (32, 1024), with copies
         assert_eq!((up.x, up.y, up.width, up.height), (32, PAGE_H, 32, 32));
-        t.place(&up, |n| ((2 * n as u32) << 16) | (2 * n as u32 + 1));
+        // Level 0 counts up in blue and green, the first copy is all red.
+        t.place(&up, |n| if n < 512 { ((2 * n as u32) << 16) | (2 * n as u32 + 1) } else { 0x7c00_7c00 });
         let bind = Binding::from_header(&[0, 0, 0, 0, 0x60, 0x80, 0x400]).unwrap();
         assert_eq!((bind.x, bind.y, bind.width, bind.height, bind.format, bind.contour), (32, PAGE_H, 32, 32, Format::Rgb1555, false));
-        // Texel index 3 is (1, 1); 8ths of a texel, wrapping by 32 texels.
-        assert_eq!(bind.sample(&t, 8.0, 8.0), 3);
-        assert_eq!(bind.sample(&t, 8.0 + 32.0 * 8.0, -31.0 * 8.0), 3);
-        assert_eq!(bind.sample(&t, -0.5, -0.5), bind.sample(&t, 31.0 * 8.0, 31.0 * 8.0));
-        // Word 1 bit 6: whole texels.
+        // The middle of a texel shows it alone. Index 3 is (1, 1).
+        let three = Some([0, 0, 24, 255]);
+        assert_eq!(bind.sample(&t, 1.5, 1.5, 0), three);
+        assert_eq!(bind.sample(&t, 1.5 + 32., 1.5 - 64., 0), three);
+        // Between texels 0 and 1; and the smaller copy further away.
+        assert_eq!(bind.sample(&t, 1.0, 0.5, 0).unwrap()[2], 4);
+        assert_eq!(bind.sample(&t, 1.5, 1.5, 256), Some([255, 0, 0, 255]));
+        assert_eq!(bind.sample(&t, 1.5, 1.5, 128).unwrap()[0], 127);
+        // Word 1 bit 6: whole texels instead of eighths.
         let coarse = Binding::from_header(&[0, 0x40, 0, 0, 0x60, 0x80, 0x400]).unwrap();
-        assert_eq!((coarse.uv_scale, coarse.sample(&t, 1.0, 1.0)), (1.0, 3));
+        assert_eq!((bind.uv_scale, coarse.uv_scale), (0.125, 1.0));
+        // Mirrored: the second copy runs backward.
+        let mirror = Binding::from_header(&[0, 0, 3, 0xc0, 0x60, 0x80, 0x400]).unwrap();
+        assert_eq!(mirror.sample(&t, 62.5, 1.5, 0), three);
         let mut saved = vec![];
         t.save(&mut saved);
         saved.push(9);
         let (back, tail) = Textures::restore(&saved).unwrap();
         assert_eq!(tail, [9]);
-        assert_eq!(bind.sample(&back, 8.0, 8.0), 3);
+        assert_eq!(bind.sample(&back, 1.5, 1.5, 0), three);
         assert!(Textures::restore(&saved[..saved.len() - 2]).is_err());
         assert_eq!(rgb(0x7FFF), [255, 255, 255]);
         assert!(Binding::from_header(&[0; 7]).is_none());

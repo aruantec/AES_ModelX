@@ -57,6 +57,15 @@ const CPU_HZ: u64 = 66_000_000;
 /// specification: 166 MHz class). The boot program measures and prints both
 /// clocks ("MPU PROCESSOR CLOCK" / "MPU BUS CLOCK").
 const STEP2_CPU_HZ: u64 = 165_000_000;
+/// Step 1.5 boards have a 100 MHz part (public board specification), 1.5 x
+/// the bus. At 66 MHz Scud Race drops to 26 pictures in a second before
+/// the race.
+const STEP15_CPU_HZ: u64 = 99_000_000;
+/// Bus ticks from handing over a scene until the 3D chips take the next
+/// one (50 us, Mpc105 boards before step 1.5). Measured on Virtua Fighter 3:
+/// it waits for this event twice per picture; without it the fight clock
+/// runs at half speed whenever a picture takes over half a refresh.
+const SCENE_TICKS: u64 = 3_300;
 /// The time base counts at a quarter of the 66 MHz bus clock.
 const TB_HZ: u64 = 16_500_000;
 
@@ -173,6 +182,8 @@ struct Board {
     /// Interrupt status bits a finished DMA transfer raises.
     dma_irq: u8,
     dma_at: u64,
+    /// When the 3D chips report that they took the scene.
+    scene_at: u64,
     dma_status: u8,
     /// The control byte at +0x0E (0x80 / 0x00 measured).
     dma_ctrl: u8,
@@ -197,17 +208,15 @@ struct Board {
 /// The JTAG chain (TDI side first), measured on Daytona USA 2 PE (black
 /// box: the program's own chain table and the scans it drives): ten
 /// devices, instruction lengths 4,4,4,5,5,4,5,5,5,5 from the TDO end
-/// (every instruction scan is 46 bits); after Test-Logic-Reset the program
-/// looks for the ID with bits 1-28 = 0x16C_4057 at stream bit 96, i.e. on
-/// the fourth device from TDO (three 32-bit IDCODEs ahead of it). The
-/// other devices' IDs are not known: they get distinct placeholder IDs.
+/// (every instruction scan is 46 bits). After Test-Logic-Reset the six
+/// graphics chips select their ID and the other four a bypass bit, as the
+/// standard says: 196 bits. Star Wars Trilogy reads exactly that many, and
+/// Daytona finds 0x16C_4057 at stream bit 100.
 /// `M3_JTAG` (IR lengths, TDI first) / `M3_JTAG_LEN` / `M3_JTAG_CAP`
 /// override it for measurements.
 fn jtag_chain(bridge: Bridge, step15: bool) -> crate::jtag::Jtag {
     use crate::jtag::{Device, Jtag};
     const IRS: [usize; 10] = [5, 5, 5, 5, 4, 5, 5, 4, 4, 4];
-    const FOUND: u32 = 0x16C_4057 << 1 | 1;
-    const OTHER: u32 = 0x16C_7057 << 1 | 1;
     // What instruction 3 reads back per device from TDO (measured one check
     // at a time; the program names the chips in its error messages):
     // Mars x2 (part 0x2D8C, version 3), Earth (0x2D8A, 4), Venus (0x2D88,
@@ -232,11 +241,7 @@ fn jtag_chain(bridge: Bridge, step15: bool) -> crate::jtag::Jtag {
         // Measurement: M3_IDC = one hex IDCODE per device from TDO ("-" = none).
         let id = match std::env::var("M3_IDC").ok().and_then(|v| v.split(',').nth(from_tdo).map(str::to_string)) {
             Some(x) => u32::from_str_radix(&x, 16).ok(),
-            None => match from_tdo {
-                0..=2 => None,
-                6 => Some(FOUND),
-                _ => Some(OTHER),
-            },
+            None => chip_ids.get(from_tdo).copied().filter(|&v| v != 0),
         };
         let mut d = Device::new(l, id);
         // Instruction 3 reads the chip's ID word back (measured: the
@@ -339,6 +344,7 @@ impl Board {
             // Independent of the done flag in the controller itself.
             dma_irq: std::env::var("M3_DMA_IRQ").ok().and_then(|v| u8::from_str_radix(&v, 16).ok()).unwrap_or(0x20),
             dma_at: u64::MAX,
+            scene_at: u64::MAX,
             dma_status: 0,
             dma_ctrl: 0,
             dma_kinds: BTreeMap::new(),
@@ -388,8 +394,9 @@ impl Board {
             // Measured: Daytona USA 2 PE's attract mode alternates latch FA
             // and F7 (line 3) and reads a table from the upper 32 MiB; with
             // line 3 ignored it read bank 0 and dereferenced 0x026B0309.
-            // Line 1 keeps its earlier role; either line sets the third bit.
-            bank = (bank & 1) | ((bank & 4) >> 1) | (((bank >> 1) | (bank >> 3)) & 1) << 2;
+            // Line 1 also selects 16 MiB: Star Wars Trilogy finds the count
+            // and pointer of its first scene there (Daytona never uses it).
+            bank = (bank & 1) | (bank & 2) | ((bank & 4) >> 1) | ((bank & 8) >> 1);
         }
         Some(((bank << 23) | o) % self.data.len())
     }
@@ -450,14 +457,13 @@ impl Board {
     }
 
     fn pending_irq(&self) -> u8 {
-        // The graphics mover can complete while the CPU masks all other
-        // sources. A read of the host interrupt register doesn't ack DMA.
-        let dma = if self.dma_status & 1 != 0 { self.dma_irq } else { 0 };
-        // The early bridge presents TxRDY as a level. The second
-        // status read of another ISR must not consume it. The later
-        // interrupt controller latches transitions (see update_tx_irq).
-        let tx = u8::from(self.pci.bridge == Bridge::Mpc105 && self.sound_tx.ready()) << 6;
-        self.irq.status | self.video_irq() | dma | tx
+        // The serial port holds its own request. Measured: Daytona USA 2
+        // PE's frame handler reads this status twice, and a request ended
+        // by its second read stops the sound queue and then the race. The
+        // early bridge shows the ready pin itself.
+        let tx = if self.pci.bridge == Bridge::Mpc105 { self.sound_tx.ready() } else { self.sound_tx.request() };
+        let tx = u8::from(tx) << 6;
+        self.irq.status | self.video_irq() | tx
     }
 
     /// The external interrupt line: any enabled source pending.
@@ -465,34 +471,30 @@ impl Board {
         self.pending_irq() & self.irq.mask != 0
     }
 
-    fn update_tx_irq(&mut self, was_ready: bool) {
-        // Acknowledge the latched bit on a data write or disable. A
-        // permanently asserted ready pin on the later bridge can
-        // retrigger indefinitely when an idle driver leaves TxEN set.
-        if !self.sound_tx.ready() {
-            self.irq.status &= !0x40;
-        } else if self.pci.bridge == Bridge::Mpc106 && !was_ready {
-            self.irq.status |= 0x40;
-        }
+    /// Ticks of the 66 MHz bus in cycles of the CPU.
+    fn bus_cycles(&self, ticks: u64) -> u64 {
+        (ticks * self.cpu_hz).div_ceil(CPU_HZ)
     }
 
     fn advance_serial(&mut self, cycles: u64) {
         self.serial_cycle = cycles;
         if self.dma_at != u64::MAX && cycles >= self.dma_at {
             self.dma_at = u64::MAX;
-            if self.dma_status & 0x80 == 0 {
-                // The early board latches a pulse until IRQ status is read.
-                // Holding the source high here prevents the ISR returning.
-                self.irq.status |= self.dma_irq;
-            } else {
+            // A pulse, latched until the interrupt status is read. Measured
+            // on both bridges: with the source held high the handlers of
+            // Star Wars Trilogy and the early games never return.
+            self.irq.status |= self.dma_irq;
+            if self.dma_status & 0x80 != 0 {
                 self.dma_status = (self.dma_status & !0x80) | self.dma_done;
             }
         }
+        if self.scene_at != u64::MAX && cycles >= self.scene_at {
+            self.scene_at = u64::MAX;
+            self.video_irq_pending |= 1 << self.vbl_bit;
+        }
         if cycles >= self.scsi.next { self.service_scsi(); }
         while self.serial_ready != u64::MAX && cycles >= self.serial_ready {
-            let was_ready = self.sound_tx.ready();
             let byte = self.sound_tx.edge(&mut self.serial_ready, self.cpu_hz);
-            self.update_tx_irq(was_ready);
             #[cfg(feature = "audio")]
             if let (Some(audio), Some(byte)) = (&mut self.audio, byte) {
                 audio.write(byte);
@@ -559,7 +561,13 @@ impl Board {
         }
         if let Some(off) = scsi::offset(self.pci.bridge, self.step15, a, n) {
             self.other(a, None);
-            return self.scsi.read(off, n);
+            let unread = self.scsi.waiting();
+            let v = self.scsi.read(off, n);
+            if unread && !self.scsi.waiting() {
+                // The program has the news; its interrupt has no cause left.
+                self.dma_at = u64::MAX;
+            }
+            return v;
         }
         let rtc_off = a.wrapping_sub(self.irq.base + 0x40000) as usize;
         if rtc_off < 64 && rtc_off + n <= 64 {
@@ -582,6 +590,11 @@ impl Board {
             let v = self.display_register(i).to_be_bytes();
             let start = (a & 3) as usize;
             return v.iter().skip(start).take(n).fold(0, |acc, &b| (acc << 8) | u64::from(b));
+        }
+        if self.pci.bridge == Bridge::Mpc106 && a & !3 == self.irq.base + 8 {
+            // Reads back what was written: Star Wars Trilogy waits for it.
+            self.other(a, None);
+            return u64::from(!self.data_bank) << (8 * (n - 1));
         }
         if a & !3 == self.irq.base + 0x14 {
             self.other(a, None);
@@ -610,7 +623,7 @@ impl Board {
         }
         if a & !3 == self.eeprom_base + 0x40004 {
             self.other(a, None);
-            return (self.sound_tx.status() as u64) << (8 * (n - 1));
+            return (self.sound_tx.read_status() as u64) << (8 * (n - 1));
         }
         if a & !3 == self.eeprom_base + 0x3c {
             self.other(a,None);
@@ -644,6 +657,14 @@ impl Board {
             }
             // Measurement: M3_IRQ_KEEP=1 keeps the bits on a status read.
             if !self.irq_keep {
+                // The script chip holds its line until its own status is
+                // read. A program that restarts it and then acknowledges
+                // here would otherwise wipe out a completion in between.
+                if self.irq.status & self.dma_irq != 0 && self.dma_at == u64::MAX
+                    && self.pci.bridge == Bridge::Mpc105 && self.scsi.waiting()
+                {
+                    self.dma_at = self.serial_cycle + self.bus_cycles(200);
+                }
                 self.irq.status = 0;
             }
             self.irq.reads += 1;
@@ -651,7 +672,8 @@ impl Board {
             return (v as u64) << (8 * (n - 1));
         }
         if crate::security::Security::contains(a) && n == 4
-            && let Some(security) = &mut self.security && security.has_key()
+            && let Some(security) = &mut self.security
+            && (security.has_key() || a >> 16 == 0xfe18)
         {
             let value = security.read(a);
             self.other(a, None);
@@ -708,13 +730,11 @@ impl Board {
         }
         if a & !7 == self.eeprom_base + 0x40000 {
             let byte = (v >> (8 * (n - 1))) as u8;
-            let was_ready = self.sound_tx.ready();
             if a & 4 != 0 {
                 self.sound_tx.control(byte, &mut self.serial_ready, self.serial_cycle, self.cpu_hz);
             } else {
                 self.sound_tx.data(byte, &mut self.serial_ready, self.serial_cycle, self.cpu_hz);
             }
-            self.update_tx_irq(was_ready);
             self.other(a, Some(v));
             return;
         }
@@ -780,8 +800,7 @@ impl Board {
                     // handler before even a one-word list flush completes.
                     // Provisional bus arbitration latency and word throughput.
                     let ticks = 200 + u64::from(le & 0x00ff_ffff);
-                    let duration = (ticks * self.cpu_hz).div_ceil(CPU_HZ);
-                    self.dma_at = self.serial_cycle.saturating_add(duration);
+                    self.dma_at = self.serial_cycle + self.bus_cycles(ticks);
                     self.dma_status = 0x80;
                 }
             }
@@ -796,6 +815,9 @@ impl Board {
             // Writing ones clears status bits (measured: the kernel writes
             // 0xFF here around transfers).
             self.dma_status &= !(v as u8 & 0x7f);
+            if self.dma_status & self.dma_done == 0 {
+                self.irq.status &= !self.dma_irq;
+            }
             self.other(a, Some(v));
             return;
         }
@@ -868,6 +890,9 @@ impl Board {
         }
         if crate::real3d::Capture::contains(a) {
             self.real3d.write(a, n, v);
+            if a >> 24 == 0x88 && self.video_timing_on && self.pci.bridge == Bridge::Mpc105 && !self.step15 {
+                self.scene_at = self.serial_cycle + self.bus_cycles(SCENE_TICKS);
+            }
             return;
         }
         self.other(a, Some(v));
@@ -898,7 +923,7 @@ impl Bus for Board {
 /// Any device that writes main RAM itself must change `ram_generation`.
 impl crate::ppc::Host for Board {
     fn sync(&mut self, cycles: u64) { self.advance_serial(cycles) }
-    fn next_event(&self) -> u64 { self.scsi.next.min(self.serial_ready).min(self.dma_at) }
+    fn next_event(&self) -> u64 { self.scsi.next.min(self.serial_ready).min(self.dma_at).min(self.scene_at) }
     fn irq_line(&self) -> Option<bool> { Some(Board::irq_line(self)) }
     fn ram(&mut self) -> (*mut u8, usize) { (self.ram.as_mut_ptr(), self.ram.len()) }
     fn ram_generation(&self) -> u64 { self.dma_count + self.scsi.moves }
@@ -1027,7 +1052,7 @@ pub struct Model3 {
     framebuffer: Vec<u32>,
     output_scale: usize,
     fault_frames: u8,
-    video_rom: crate::geometry::VideoRom,
+    video_rom: std::sync::Arc<crate::geometry::VideoRom>,
     raster: Option<crate::raster::Raster>,
     /// The last exceptions taken: (vector address, SRR0, SRR1).
     exceptions: std::collections::VecDeque<(u32, u32, u32)>,
@@ -1044,8 +1069,6 @@ pub struct Model3 {
     last_misses: std::collections::VecDeque<(u32, u32, u32, u32)>,
     after_last_miss: Vec<(u32, u32)>,
     vblank_bit: u8,
-    render_irq: bool,
-    render_edges: u64,
     /// The data accesses just before the first TLB miss.
     before_miss: Vec<(u32, u32, u8, bool, u64)>,
     /// MSR[PR] changes: (pc before, pc after, MSR after, SRR1).
@@ -1074,6 +1097,9 @@ pub struct Model3 {
     jit: bool,
 }
 
+/// Star Wars Trilogy's program.
+const LEVER_CABINET: u64 = 0x1AED_6F16_8CAD_CC8B;
+
 impl Model3 {
     /// Builds the board; the program chips' lane order is found by the
     /// black-box probe (the layout that executes longest from reset).
@@ -1101,10 +1127,14 @@ impl Model3 {
             // The key is never built in: it comes from a `.key` file in the set.
             let mut security = crate::security::Security::new(crate::security::key_from_set(&roms.extra));
             security.fingerprint = fingerprint;
+            // The only known set for the feedback lever cabinet. Its ROMs
+            // hold no trace of the lever's own controller.
+            board.cabinet.lever = fingerprint == LEVER_CABINET;
             board.security = Some(security);
         }
         if !bridge_is_106 && step15_driving_board(&roms.extra) {
             board.step15 = true;
+            board.cpu_hz = STEP15_CPU_HZ;
             board.jtag = jtag_chain(Bridge::Mpc105, true);
         }
         if board.step15 || (bridge_is_106 && has_motor_controller(&roms.extra)) {
@@ -1135,6 +1165,8 @@ impl Model3 {
         if let Some(mul) = std::env::var("M3_CPU_MUL").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m > 1) {
             board.cpu_hz *= mul;
         }
+        let video_rom = std::sync::Arc::new(crate::geometry::VideoRom::from_extra(roms.extra));
+        board.real3d.rom = Some(video_rom.clone());
         Ok(Model3 {
             cpu: Ppc603::new(pvr, tb_period(board.cpu_hz)),
             board,
@@ -1145,7 +1177,7 @@ impl Model3 {
             framebuffer: vec![0; 496 * 384],
             output_scale: 1,
             fault_frames: 0,
-            video_rom: crate::geometry::VideoRom::from_extra(roms.extra),
+            video_rom,
             // Keep tile-only output available for isolation runs.
             raster: match std::env::var("M3_FLAT").as_deref() {
                 Ok("0") => None,
@@ -1162,8 +1194,6 @@ impl Model3 {
             // Measured: Daytona USA 2 PE's main loop only runs with the frame
             // interrupt on status bit 1 (bits 0 and 2-7 leave it waiting).
             vblank_bit: 1,
-            render_irq: std::env::var("M3_RENDER_IRQ").as_deref() != Ok("0"),
-            render_edges: 0,
             before_miss: Vec::new(),
             pr_changes: Vec::new(),
             pcs: Default::default(),
@@ -1201,6 +1231,9 @@ impl Model3 {
     pub fn jit_stats(&self) -> Option<crate::ppc::JitStats> {
         self.cpu.jit_stats()
     }
+
+    /// Whether the cabinet is steered with a wheel.
+    pub fn has_wheel(&self) -> bool { self.board.link.is_some() }
 
     /// Measurement hook: the interrupt status bit the frame interrupt sets.
     pub fn set_vblank_bit(&mut self, bit: u8) {
@@ -1293,50 +1326,35 @@ impl Model3 {
             }
         }
         self.irq_raised += 1;
-        // The original PCI mover submits dynamic polygons and the display
-        // list together, then rings the command port. With only a retrace
-        // event, the CPU parks for a whole extra refresh on each submission.
-        // Provisional timing: sample completion halfway through scanout.
-        // Never advance the display clock, sound or inputs twice per frame.
-        if self.render_irq && self.board.video_timing_on
-            && self.board.pci.bridge == Bridge::Mpc105 && !self.board.step15
-        {
-            let before = self.scene_writes();
-            self.run_cpu_until(self.cpu.cycles + (end - self.cpu.cycles) / 2);
-            self.complete_scene(before);
-        }
         self.run_cpu_until(end);
         // Flush the cabinet up to the exact CPU time at save boundaries.
         if let Some(link) = &mut self.board.link {
             link.sync(self.cpu.cycles, self.board.cpu_hz);
         }
         self.frame += 1;
-        #[cfg(feature = "audio")]
-        if let Some(audio) = &mut self.board.audio { audio.frame(); }
         // Avoid reporting normal device probing or transient exceptions as a stall.
         let fault = self.board.expansion_reads != 0
             && self.cpu.srr1 & crate::ppc::PROG_ILLEGAL != 0
             && self.cpu.msr & crate::ppc::MSR_EE == 0
             && self.cpu.pc >= self.board.rom_base;
         self.fault_frames = if fault { self.fault_frames.saturating_add(1) } else { 0 };
+        // The sound board has all bytes of this frame; it needs nothing from
+        // the picture and the picture nothing from it.
+        #[cfg(feature = "audio")]
+        if let Some(mut audio) = self.board.audio.take() {
+            let audio = std::thread::scope(|scope| {
+                let sound = scope.spawn(move || {
+                    audio.frame();
+                    audio
+                });
+                self.render_frame();
+                sound.join()
+            });
+            self.board.audio = Some(audio.map_err(|_| "The sound board stopped")?);
+            return Ok(());
+        }
         self.render_frame();
         Ok(())
-    }
-
-    fn scene_writes(&self) -> [u64; 3] {
-        [0x98, 0x8e, 0x88].map(|page| {
-            self.board.real3d.regions.get(&page).map_or(0, |region| region.writes)
-        })
-    }
-
-    fn complete_scene(&mut self, before: [u64; 3]) {
-        let line = 1 << self.vblank_bit;
-        if self.board.video_irq_enable & line != 0 && self.board.video_irq_pending & line == 0
-            && self.scene_writes().iter().zip(before).all(|(&now, was)| now > was)
-        {
-            self.board.video_irq_pending |= line;
-            self.render_edges += 1;
-        }
     }
 
     fn run_cpu_until(&mut self, end: u64) {
@@ -1639,6 +1657,8 @@ impl Model3 {
             link.rebase(self.cpu.cycles, self.board.cpu_hz);
         }
         self.board.dma_at = dma_at;
+        // At worst the frame event at the start of the next frame stands in.
+        self.board.scene_at = u64::MAX;
         if let Some(chip) = eeprom {
             self.board.eeprom = chip;
             self.board.eeprom_latch = io[IO_CLOCK_SIZE];
@@ -1672,7 +1692,8 @@ impl Model3 {
         if !io.is_empty() {
             self.board.data_bank = io[4];
             self.board.cabinet.channel = io[5] & 7;
-            self.board.irq.status = io[6];
+            // Older states latched the transmitter's level (0x40) here.
+            self.board.irq.status = io[6] & !0x40;
             // Older snapshots stored the diagnostic latch in this slot
             // and omitted +0x14. Keep all sources available on migration.
             self.board.irq.mask = if matches!(io.get(..4), Some(b"IO09" | b"IO10" | b"IO11")) { io[7] } else { 0xff };
@@ -1686,6 +1707,7 @@ impl Model3 {
         // Legacy states have no video board snapshot. Never retain a
         // later frame's display list or depth cache after rewinding.
         self.board.real3d = video;
+        self.board.real3d.rom = Some(self.video_rom.clone());
         if self.raster.is_some() {
             self.raster = Some(crate::raster::Raster::at_scale(self.output_scale));
         }
@@ -1772,7 +1794,6 @@ impl Model3 {
             s += &format!("\nPPC illegal instruction at {:08X}, diagnostic latch {:02X}",
                 c.srr0, self.board.diagnostics);
         }
-        s += &format!("\nscene completion interrupts {}", self.render_edges);
         let mut hot: Vec<_> = self.hot.iter().collect();
         hot.sort_by(|a, b| b.1.cmp(a.1));
         s += "\nhot pcs:";
@@ -2037,27 +2058,35 @@ mod tests {
     }
 
     #[test]
-    fn scene_completion_requires_new_geometry_list_and_command() {
+    fn the_3d_chips_report_a_taken_scene_on_the_early_board_only() {
+        for step15 in [false, true] {
+            let (mut m, _) = synthetic_board();
+            m.board.pci.bridge = Bridge::Mpc105;
+            m.board.step15 = step15;
+            m.board.video_timing_on = true;
+            m.board.write32(0x8e000000, 1);
+            assert_eq!(m.board.scene_at, u64::MAX);
+            m.board.write32(0x88000000, 1);
+            if step15 {
+                assert_eq!(m.board.scene_at, u64::MAX);
+                continue;
+            }
+            let at = m.board.serial_cycle + SCENE_TICKS;
+            assert_eq!(crate::ppc::Host::next_event(&m.board), at);
+            m.board.advance_serial(at - 1);
+            assert_eq!(m.board.video_irq_pending, 0);
+            m.board.advance_serial(at);
+            assert_eq!(m.board.video_irq_pending, 1 << m.board.vbl_bit);
+            assert_eq!(m.board.scene_at, u64::MAX);
+        }
+    }
+
+    #[test]
+    fn step_15_bus_delays_follow_its_faster_processor() {
         let (mut m, _) = synthetic_board();
-        let before = m.scene_writes();
-        m.board.real3d.write(0x98000000, 4, 1);
-        m.board.real3d.write(0x8e000000, 4, 1);
-        m.complete_scene(before);
-        assert_eq!(m.board.video_irq_pending, 0);
-        m.board.real3d.write(0x88000000, 4, 1);
-        m.board.video_irq_enable = 0;
-        m.complete_scene(before);
-        assert_eq!(m.board.video_irq_pending, 0);
-        m.board.video_irq_enable = 2;
-        m.complete_scene(before);
-        m.complete_scene(before);
-        assert_eq!(m.render_edges, 1);
-        assert_eq!(m.board.video_irq_pending, 2);
-        m.board.video_irq_pending = 0;
-        let before = m.scene_writes();
-        m.board.real3d.write(0x88000000, 4, 1);
-        m.complete_scene(before);
-        assert_eq!(m.board.video_irq_pending, 0);
+        assert_eq!(m.board.bus_cycles(200), 200);
+        m.board.cpu_hz = STEP15_CPU_HZ;
+        assert_eq!(m.board.bus_cycles(200), 300);
     }
 
     #[test]
@@ -2167,24 +2196,24 @@ mod tests {
         let (mut m, _) = synthetic_board();
         let b = &mut m.board;
         let mask = b.irq.base + 0x14;
-        b.irq.status = 0x40;
+        b.irq.status = 0x20;
         b.write8(mask, 0x05);
         assert!(!b.irq_line());
         let enabled = b.read8(mask);
         assert_eq!(enabled, 0x05);
-        b.write8(mask, enabled | 0x40);
-        assert_eq!(b.read32(mask), 0x4500_0000);
+        b.write8(mask, enabled | 0x20);
+        assert_eq!(b.read32(mask), 0x2500_0000);
         assert!(b.irq_line());
         b.write8(b.irq.base + 0x1c, 0);
         assert!(b.irq_line());
-        assert_eq!(b.read8(mask), 0x45);
+        assert_eq!(b.read8(mask), 0x25);
         b.write8(b.irq.base + 0x1c, 0xfd);
         let state = m.save_state();
         m.board.write8(mask, 0);
         m.board.write8(mask + 8, 0);
         m.load_state(&state).unwrap();
         assert_eq!(m.board.read8(mask + 8), 0xfd);
-        assert_eq!(m.board.read8(mask), 0x45);
+        assert_eq!(m.board.read8(mask), 0x25);
         assert!(m.board.irq_line());
     }
 
@@ -2213,14 +2242,16 @@ mod tests {
         m.board.write8(port + 4, 0x40);
         m.load_state(&saved).unwrap();
         assert_eq!(m.board.serial_ready, at);
-        assert_eq!(m.board.read8(port + 4), 0);
+        assert_eq!(m.board.read8(port + 4), 0x80);
         m.board.advance_serial(at);
         assert_eq!(m.board.sound_tx.save(), expected);
-        assert_eq!(m.board.read8(port + 4), 1);
+        assert_eq!(m.board.read8(port + 4), 0x81);
     }
 
     #[test]
-    fn later_bridge_latches_each_transmit_ready_transition_once() {
+    /// Daytona USA 2 PE reads the interrupt status twice in its frame
+    /// handler. Only the serial chip's own status read ends the request.
+    fn later_bridge_keeps_the_transmit_request_until_the_serial_status_is_read() {
         let mut b = Board::new(vec![0; 8 << 20]);
         b.write8(0xfe100014, 0x40);
         b.write8(0xfe080004, 0x4e);
@@ -2228,11 +2259,14 @@ mod tests {
         b.advance_serial(b.serial_ready);
         assert!(b.irq_line());
         assert_eq!(b.read8(0xfe100018), 0x40);
+        assert_eq!(b.read8(0xfe100018), 0x40);
+        assert!(b.irq_line());
+        assert_eq!(b.read8(0xfe080004), 0x85);
         assert!(!b.irq_line());
-        assert_eq!(b.read8(0xfe080004), 5);
         b.write8(0xfe080000, 0x90);
         b.advance_serial(b.serial_ready);
-        assert_eq!(b.read8(0xfe100018), 0x40);
+        assert!(b.irq_line());
+        assert_eq!(b.read8(0xfe080004), 0x81);
         b.advance_serial(b.serial_ready);
         assert!(!b.irq_line());
     }
@@ -2265,7 +2299,7 @@ mod tests {
         b.advance_serial(start + CPU_HZ / 3125);
         assert_eq!(b.read8(0xf0100018), 0x40);
         b.advance_serial(100_000);
-        assert_eq!(b.read8(0xf0080004), 5);
+        assert_eq!(b.read8(0xf0080004), 0x85);
         assert!(b.irq_line());
         b.write8(0xf0080004, 6);
         assert!(!b.irq_line());
@@ -2311,6 +2345,15 @@ mod tests {
         let out = b.read8(base + 16) != 0;
         b.write8(base + 12, p | 0x40);
         out
+    }
+
+    #[test]
+    fn the_scan_chain_shows_the_same_ids_right_after_a_reset() {
+        let mut b = Board::new(vec![0; 8 << 20]);
+        for tms in [true, true, true, true, true, false, true, false, false] { jtag_clock(&mut b, tms, false); }
+        let bits: Vec<bool> = (0..196).map(|i| jtag_clock(&mut b, i == 195, false)).collect();
+        let word = |at: usize| bits[at..at + 32].iter().enumerate().fold(0u32, |v, (i, &x)| v | (x as u32) << i);
+        assert_eq!([3, 35, 68, 100, 132, 164].map(word), scan_graphics_ids(Board::new(vec![0; 8 << 20])));
     }
 
     fn scan_graphics_ids(mut b: Board) -> [u32; 6] {
@@ -2425,8 +2468,12 @@ mod tests {
         }
         let line1 = [0xff, 0xfe, 0xfb, 0xfa, 0xfd, 0xfc, 0xf9, 0xf8];
         let line3 = [0xff, 0xfe, 0xfb, 0xfa, 0xf7, 0xf6, 0xf3, 0xf2];
-        for (i, select) in line1.into_iter().enumerate().chain(line3.into_iter().enumerate()) {
+        // Lines 1 and 2 both select the second half of 32 MiB: Star Wars
+        // Trilogy uses line 1, Daytona USA 2 line 2.
+        let bank1 = [0, 1, 2, 3, 2, 3, 2, 3];
+        for (i, select) in bank1.into_iter().zip(line1).chain(line3.into_iter().enumerate()) {
             b.write8(0xfe10_0008, select);
+            assert_eq!(b.read8(0xfe10_0008), select, "reads back");
             b.write8(0xfe04_0014, 0);
             assert_eq!(b.read8(0xff00_0000), i as u8);
             let expected = 0x1200_3456 | ((i as u32) << 16);
@@ -2488,10 +2535,10 @@ mod tests {
         assert!(!b.irq_line());
         b.advance_serial(at);
         assert_eq!(b.read8(0xC200_000C) & 1, 1, "done");
-        assert_eq!(b.read8(0xFE10_0018), b.dma_irq);
         assert!(b.irq_line());
+        assert_eq!(b.read8(0xFE10_0018), b.dma_irq);
+        assert!(!b.irq_line(), "a pulse, gone once it was seen");
         b.write8(0xC200_000D, 0xFF);
-        assert!(!b.irq_line());
         assert_eq!(b.read8(0xC200_000C) & 1, 0, "write one to clear");
         // A transfer aimed at the controller itself must not start another.
         b.write32(0xC200_0004, 0xC200_0000u32.swap_bytes());

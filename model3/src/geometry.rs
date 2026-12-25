@@ -34,7 +34,7 @@ impl VideoRom {
     /// The two successive sockets in each pair supply low and high halves.
     /// Keep the native 256-bit layout rather than duplicating the ROM.
     #[inline]
-    fn word(&self, addr: u32) -> Option<u32> {
+    pub(crate) fn word(&self, addr: u32) -> Option<u32> {
         if addr >= LIMIT {
             return None;
         }

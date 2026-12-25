@@ -10,16 +10,34 @@ pub(super) struct Tx {
     arming: bool,
     holding: Option<u8>,
     shifting: Option<u8>,
+    /// The program has read the status since the ready pin rose.
+    seen: bool,
 }
 
 impl Tx {
     pub fn status(&self) -> u8 {
-        u8::from(self.holding.is_none()) | (u8::from(self.shifting.is_none()) << 2)
+        // DSR, bit 7: the sound board is there. Measured: Star Wars Trilogy
+        // sends nothing without it; the other titles do not look at it.
+        0x80 | u8::from(self.holding.is_none()) | (u8::from(self.shifting.is_none()) << 2)
     }
 
     // The ready pin is gated by TxEN. The buffer status bit is independent.
     pub fn ready(&self) -> bool {
         self.enabled && !self.arming && self.holding.is_none()
+    }
+
+    /// A status read by the program. It also ends the interrupt request.
+    pub fn read_status(&mut self) -> u8 {
+        self.seen |= self.ready();
+        self.status()
+    }
+
+    /// The interrupt request on the later boards: from the rising edge of
+    /// the ready pin until the program reads the status or writes a byte.
+    /// Measured: Star Wars Trilogy's handler reads the status with nothing
+    /// to send and expects no further interrupt.
+    pub fn request(&self) -> bool {
+        self.ready() && !self.seen
     }
 
     pub fn control(&mut self, byte: u8, next: &mut u64, now: u64, hz: u64) {
@@ -31,6 +49,7 @@ impl Tx {
         } else {
             let enabling = !self.enabled && byte & 1 != 0;
             self.enabled = byte & 1 != 0;
+            self.seen &= self.enabled;
             if enabling && *next == u64::MAX {
                 self.arming = true;
                 *next = now.saturating_add(hz / 31_250);
@@ -45,6 +64,7 @@ impl Tx {
 
     pub fn data(&mut self, byte: u8, next: &mut u64, now: u64, hz: u64) {
         self.holding = Some(byte);
+        self.seen = false;
         if self.enabled && self.shifting.is_none() {
             // TxRDY must stay low until the UART clocks the start bit.
             // Raising it on the next CPU instruction loses the edge during
@@ -75,7 +95,8 @@ impl Tx {
             | (u8::from(self.enabled) << 1)
             | (u8::from(self.holding.is_some()) << 2)
             | (u8::from(self.shifting.is_some()) << 3)
-            | (u8::from(self.arming) << 4);
+            | (u8::from(self.arming) << 4)
+            | (u8::from(self.seen) << 5);
         [
             flags,
             self.mode.unwrap_or(0),
@@ -94,8 +115,10 @@ impl Tx {
             arming: f & 16 != 0,
             holding: (f & 4 != 0).then_some(holding),
             shifting: (f & 8 != 0).then_some(shifting),
+            seen: f & 32 != 0,
         };
-        if f > 31
+        if f > 63
+            || (tx.seen && !tx.ready())
             || (tx.arming && (!tx.enabled || tx.shifting.is_some()))
             || (tx.mode.is_none() && tx.enabled)
             || ((tx.shifting.is_some() || tx.arming) != (next != u64::MAX) && tx.holding.is_none())
@@ -127,9 +150,9 @@ mod tests {
         assert_eq!(next, 4257);
         assert_eq!(tx.edge(&mut next, 66_000_000), None);
         assert!(tx.ready());
-        assert_eq!(tx.status(), 1);
+        assert_eq!(tx.status(), 0x81);
         tx.data(0x30, &mut next, 4400, 66_000_000);
-        assert_eq!(tx.status(), 0);
+        assert_eq!(tx.status(), 0x80);
         assert_eq!(next, 4257 + 21120);
         let mut tx = Tx::restore(&tx.save(), next).unwrap();
         assert_eq!(tx.edge(&mut next, 66_000_000), Some(0x90));
@@ -137,6 +160,24 @@ mod tests {
         assert!(!tx.ready());
         assert_eq!(tx.edge(&mut next, 66_000_000), Some(0x30));
         assert_eq!(next, u64::MAX);
-        assert_eq!(tx.status(), 5);
+        assert_eq!(tx.status(), 0x85);
+    }
+
+    #[test]
+    fn the_request_ends_with_a_status_read_and_returns_after_a_byte() {
+        let mut tx = Tx::default();
+        let mut next = u64::MAX;
+        tx.control(0x4e, &mut next, 0, 66_000_000);
+        tx.control(0x37, &mut next, 0, 66_000_000);
+        assert!(!tx.request());
+        tx.edge(&mut next, 66_000_000);
+        assert!(tx.request());
+        tx.read_status();
+        assert!(tx.ready() && !tx.request());
+        let tx2 = Tx::restore(&tx.save(), next).unwrap();
+        assert!(!tx2.request());
+        tx.data(0x90, &mut next, 0, 66_000_000);
+        tx.edge(&mut next, 66_000_000);
+        assert!(tx.request());
     }
 }

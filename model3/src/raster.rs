@@ -1,31 +1,62 @@
-//! Experimental direct-color geometry pass. Draw only the scene graph
-//! referenced by a live viewport. Textured (texture.rs); fog, translucency
-//! and priority are incomplete.
+//! Scene renderer: walks the display list of a submission, lights and
+//! projects its polygons and fills them on several threads. The meaning of
+//! the header fields comes from comparing them with the pictures they form.
 use crate::{
     display_list::{self, Format, Instance},
     geometry::{Face, VideoRom},
     real3d::Capture,
     texture::{Binding, Textures},
 };
+use std::sync::Mutex;
+
 const W: usize = 496;
 const H: usize = 384;
 const NEAR: f32 = 0.1;
+const SECOND: u32 = 0x800000;
+/// Rows of a band at native size. Threads take one band after the other.
+const ROWS: usize = 16;
+const MAX_FACES: usize = 200_000;
 type Point = [f32; 3];
-/// Position then texture coordinates (1/16 texel); after projection the
-/// screen position, 1/w and both coordinates divided by w.
-type Vert = [f32; 5];
+/// Position, texture coordinates in texels and light. After projection the
+/// screen position, 1/w and the other three divided by w.
+type Vert = [f32; 6];
+
+fn dot(a: Point, b: Point) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// What a viewport says about its picture and light.
 #[derive(Clone, Copy)]
-struct Camera {
+struct View {
     bounds: [usize; 4],
+    /// Views with a higher number cover those with a lower one, at any depth.
+    layer: usize,
     focal: [f32; 2],
     center: [f32; 2],
+    /// Direction to the sun, as the camera sees it, times its strength.
     sun: Point,
-    light: f32,
+    ambient: f32,
+    fog: Fog,
 }
-impl Camera {
+
+#[derive(Clone, Copy, Default)]
+struct Fog {
+    color: [f32; 3],
+    /// Share of the fog color right at the camera. Below zero, the fog
+    /// begins at a distance.
+    start: f32,
+    /// More of it for each unit of distance.
+    density: f32,
+}
+
+impl View {
     fn new(bus: &Capture, instance: Instance) -> Option<Self> {
-        let v = instance.viewport;
-        let get = |i: u32| display_list::word(bus, v + i).unwrap_or_default();
+        let get = |i: u32| display_list::word(bus, instance.viewport + i).unwrap_or_default();
+        let float = |i: u32| {
+            Some(f32::from_bits(get(i)))
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.)
+        };
         let size = get(20);
         let origin = get(26);
         let [fx, fy, cx, cy] = instance.projection;
@@ -39,18 +70,30 @@ impl Camera {
         if width == 0 || height == 0 || x >= W || y >= H {
             return None;
         }
-        let sun = std::array::from_fn(|i| f32::from_bits(get(4 + i as u32)));
-        let light = f32::from_bits(get(7));
+        // The board's own axes are forward, right and down: matrix 0 of all
+        // titles turns their right, up and backward into them.
+        let power = float(7);
+        let sun = [float(5) * power, -float(6) * power, -float(4) * power];
+        let color = get(34);
         Some(Self {
             bounds: [x, y, (x + width).min(W), (y + height).min(H)],
+            layer: (get(0) >> 3 & 3) as usize,
             focal: [fx * width as f32, fy * height as f32],
             center: [x as f32 + cx * width as f32, y as f32 + cy * height as f32],
             sun,
-            light,
+            ambient: (get(36) >> 8 & 255) as f32 / 255.,
+            fog: Fog {
+                color: [16, 8, 0].map(|s| (color >> s & 255) as f32),
+                // Word 37 has a signed offset in whole units. Measured: Daytona
+                // USA 2 has -14 at a density of 0.5 and -10 at 25.7 in its
+                // small windows, whose models stand just before that distance.
+                start: (get(32) & 255) as f32 / 255. + f32::from((get(37) >> 8) as i8),
+                density: float(35).max(0.),
+            },
         })
     }
 
-    fn project(self, [x, y, z, u, v]: Vert) -> Vert {
+    fn project(&self, [x, y, z, u, v, light]: Vert) -> Vert {
         let d = 1.0 / -z;
         [
             self.center[0] + x * self.focal[0] * d,
@@ -58,13 +101,8 @@ impl Camera {
             d,
             u * d,
             v * d,
+            light * d,
         ]
-    }
-    fn shade(self, normal: Point, color: u32) -> u32 {
-        let dot = self.sun[0] * normal[0] + self.sun[1] * normal[1] + self.sun[2] * normal[2];
-        let k = (0.35 - dot * self.light).clamp(0.05, 1.);
-        let channel = |s: u32| (((color >> s) & 255) as f32 * k) as u32;
-        0xff000000 | channel(24) << 16 | channel(16) << 8 | channel(8)
     }
 }
 
@@ -75,14 +113,38 @@ fn opacity(header: &[u32; 7]) -> u32 {
     (header[6] >> 18 & 0x3F).min(32)
 }
 
-/// Project once, then clip to disjoint scanline ranges during rasterization.
+/// Ads on walls, skid marks and the shadows on a floor are see-through
+/// polygons in the plane of a solid one, and rounding alone would decide
+/// which of the two is in front. They lie on top as long as the solid one is
+/// closer by no more than this part of the distance.
+const ON_TOP: f32 = 1. / 256.;
+
+/// How the pixels of a polygon get their color.
+#[derive(Clone, Copy)]
+struct Surface {
+    color: [f32; 3],
+    texture: Option<Binding>,
+    /// Texture coordinates between those of the corners. Rounding at an
+    /// edge would otherwise reach the next repeat, and a light line from the
+    /// opposite side of the texture runs along dark walls (Daytona USA 2).
+    texels: [[f32; 2]; 2],
+    opacity: u32,
+    fog: Fog,
+    source: (u32, [u32; 7]),
+}
+
+impl Surface {
+    /// Drawn after the solid polygons of its layer.
+    fn blends(&self) -> bool {
+        self.opacity < 32 || self.texture.is_some_and(|b| b.has_alpha())
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Triangle {
     bounds: [usize; 4],
     tri: [Vert; 3],
-    color: u32,
-    texture: Option<Binding>,
-    opacity: u32,
-    source: (u32, [u32; 7]),
+    surface: u32,
 }
 
 pub struct Raster {
@@ -92,44 +154,35 @@ pub struct Raster {
     depth: Vec<f32>,
     last: Option<u64>,
     remaining: usize,
-    opaque: Vec<Triangle>,
-    deferred: Vec<Triangle>,
+    surfaces: Vec<Surface>,
+    /// For each layer the solid triangles and those that blend.
+    layers: [[Vec<Triangle>; 2]; 4],
     workers: usize,
     /// Diagnostic (M3_PICK=x,y): report every polygon that writes that pixel.
     pick: Option<usize>,
-    /// Diagnostic (M3_CATALOG=first): draw the boot catalog's objects.
-    catalog: Option<usize>,
-    /// Draw every face untextured (the catalog has no textures uploaded).
-    plain: bool,
 }
 
 impl Raster {
-    #[cfg(test)]
-    fn new() -> Self {
-        Self::at_scale(1)
-    }
-
     pub fn at_scale(scale: usize) -> Self {
         debug_assert!((1..=4).contains(&scale));
+        let pick = std::env::var("M3_PICK").ok().and_then(|v| {
+            let (x, y) = v.split_once(',')?;
+            Some(y.trim().parse::<usize>().ok()? * W * scale + x.trim().parse::<usize>().ok()?)
+        });
         Self {
             scale,
             color: vec![0; W * H * scale * scale],
             depth: vec![0.; W * H * scale * scale],
             last: None,
             remaining: 0,
-            deferred: Vec::new(),
-            pick: std::env::var("M3_PICK").ok().and_then(|v| {
-                let (x, y) = v.split_once(',')?;
-                Some(y.trim().parse::<usize>().ok()? * W * scale + x.trim().parse::<usize>().ok()?)
-            }),
-            workers: std::thread::available_parallelism().map_or(1, |n| n.get().min(4 * scale)),
-            opaque: Vec::new(),
-            catalog: std::env::var("M3_CATALOG")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            plain: false,
+            surfaces: Vec::new(),
+            layers: Default::default(),
+            workers: std::thread::available_parallelism()
+                .map_or(1, |n| (n.get() * 3 / 4).clamp(1, 12)),
+            pick,
         }
     }
+
     pub fn draw(&mut self, bus: &Capture, rom: &VideoRom, format: Format, dst: &mut [u32]) {
         let Some(command) = bus.regions.get(&0x88) else {
             return;
@@ -138,9 +191,9 @@ impl Raster {
             self.last = Some(command.writes);
             self.depth.fill(0.);
             self.color.fill(0);
-            self.opaque.clear();
-            self.deferred.clear();
-            self.remaining = 100_000;
+            self.surfaces.clear();
+            self.layers.iter_mut().flatten().for_each(Vec::clear);
+            self.remaining = MAX_FACES;
             let scale = if format == Format::Step1 {
                 1. / 128.
             } else {
@@ -149,22 +202,21 @@ impl Raster {
             // The boot catalog lists every object with no placements.
             // Live viewport roots reference transform nodes instead.
             if display_list::word(bus, SECOND + 2).unwrap_or_default() >> 24 == 0 {
+                let mut view = (u32::MAX, None);
                 display_list::walk(bus, format, |instance| {
-                    if self.remaining == 0 {
-                        return;
+                    if view.0 != instance.viewport {
+                        view = (instance.viewport, View::new(bus, instance));
                     }
-                    let Some(camera) = Camera::new(bus, instance) else {
+                    let (Some(view), true) = (&view.1, self.remaining > 0) else {
                         return;
                     };
                     let _ = rom.faces(bus, instance.model, |face| {
                         if self.remaining > 0 {
                             self.remaining -= 1;
-                            self.face(instance, camera, scale, face);
+                            self.face(&instance, view, scale, face);
                         }
                     });
                 });
-            } else if let Some(first) = self.catalog {
-                self.draw_catalog(bus, rom, format, scale, first);
             }
             self.rasterize(&bus.textures);
         }
@@ -173,178 +225,162 @@ impl Raster {
         }
     }
 
-    fn rasterize(&mut self, textures: &Textures) {
-        let opaque = &self.opaque;
-        let deferred = &self.deferred;
-        let pick = self.pick;
-        // Do not pay for worker threads on small or empty submissions.
-        let workers = if opaque.len() + deferred.len() < 256 {
-            1
-        } else {
-            self.workers
-        };
-        let width = W * self.scale;
-        let height = H * self.scale;
-        let rows = height.div_ceil(workers);
-        let draw = |mut band: Band<'_>| {
-            // Ordered traversal keeps depth ties and translucent blending
-            // identical to a single pass, even across a band boundary.
-            for d in opaque.iter().chain(deferred) {
-                if d.bounds[1] >= band.end || d.bounds[3] <= band.start {
-                    continue;
-                }
-                band.source = d.source;
-                band.triangle(
-                    d.bounds,
-                    d.tri,
-                    d.color,
-                    d.texture.map(|b| (b, textures)),
-                    d.opacity,
-                );
-            }
-        };
-        std::thread::scope(|scope| {
-            let slices = self
-                .color
-                .chunks_mut(rows * width)
-                .zip(self.depth.chunks_mut(rows * width));
-            for (i, (color, depth)) in slices.enumerate() {
-                let mut band = Band::with_stride(color, depth, i * rows, width);
-                band.pick = pick;
-                if band.end == height {
-                    draw(band);
-                } else {
-                    scope.spawn(move || draw(band));
-                }
-            }
-        });
-    }
-
-    /// Diagnostic: the boot catalog lists objects without placements. Draw
-    /// unique ones from index `first` in a 6 x 4 grid, each turned and fitted
-    /// to its cell, to check model decoding before any live scene exists.
-    fn draw_catalog(
-        &mut self,
-        bus: &Capture,
-        rom: &VideoRom,
-        format: Format,
-        scale: f32,
-        first: usize,
-    ) {
-        const COLS: usize = 6;
-        const ROWS: usize = 4;
-        let mut seen = std::collections::HashSet::new();
-        let mut models = Vec::new();
-        display_list::walk(bus, format, |i| {
-            if seen.insert(i.model) {
-                models.push(i);
-            }
-        });
-        let (yaw, pitch) = (0.6f32, 0.45f32);
-        let (cy, sy, cp, sp) = (yaw.cos(), yaw.sin(), pitch.cos(), pitch.sin());
-        // Columns of Rx(pitch) * Ry(yaw).
-        let axes = [
-            [cy, sp * sy, -cp * sy],
-            [0., cp, sp],
-            [sy, -sp * cy, cp * cy],
-        ];
-        self.plain = true;
-        for (n, instance) in models.into_iter().skip(first).take(COLS * ROWS).enumerate() {
-            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-            let _ = rom.faces(bus, instance.model, |f| {
-                for v in &f.vertices[..f.count] {
-                    for k in 0..3 {
-                        lo[k] = lo[k].min(v.position[k] as f32 * scale);
-                        hi[k] = hi[k].max(v.position[k] as f32 * scale);
-                    }
-                }
-            });
-            if lo[0] > hi[0] {
-                continue;
-            }
-            let c: Point = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.);
-            let r = (0..3)
-                .map(|k| (hi[k] - lo[k]) / 2.)
-                .fold(0f32, |a, d| a + d * d)
-                .sqrt()
-                .max(1e-6);
-            let mut transform = display_list::Transform {
-                axes,
-                origin: [0.; 3],
-            };
-            let rc = transform.direction(c);
-            transform.origin = [-rc[0], -rc[1], -rc[2] - 3. * r];
-            let (w, h) = (W / COLS, H / ROWS);
-            let (x, y) = (n % COLS * w, n / COLS * h);
-            let fit = 1.4 * w.min(h) as f32;
-            let camera = Camera {
-                bounds: [x, y, x + w, y + h],
-                focal: [fit, fit],
-                center: [(x + w / 2) as f32, (y + h / 2) as f32],
-                sun: [0., -0.894, 0.447],
-                light: 0.6,
-            };
-            let instance = Instance {
-                transform,
-                ..instance
-            };
-            let _ = rom.faces(bus, instance.model, |face| {
-                self.face(instance, camera, scale, face);
-            });
+    fn face(&mut self, instance: &Instance, view: &View, scale: f32, face: &Face) {
+        let h = &face.header;
+        let opacity = opacity(h);
+        if opacity == 0 {
+            return;
         }
-        self.plain = false;
-    }
-
-    fn face(&mut self, instance: Instance, camera: Camera, scale: f32, face: &Face) {
-        let mut points = [[0.; 5]; 4];
+        let texture = Binding::from_header(h);
+        let texels = texture.map_or(1., |t| t.uv_scale);
+        // Matrices can scale; light needs unit normals.
+        let unit = |n: Point| {
+            let n = instance.transform.direction(n);
+            let len = dot(n, n).sqrt();
+            if len > 1e-6 { n.map(|c| c / len) } else { n }
+        };
+        let mut points = [[0.; 6]; 4];
         for (p, v) in points.iter_mut().zip(&face.vertices).take(face.count) {
             let [x, y, z] = instance
                 .transform
                 .point(v.position.map(|q| q as f32 * scale));
-            *p = [x, y, z, v.uv[0] as f32, v.uv[1] as f32];
+            *p = [
+                x,
+                y,
+                z,
+                v.uv[0] as f32 * texels,
+                v.uv[1] as f32 * texels,
+                1.,
+            ];
             if !p.iter().all(|q| q.is_finite()) {
                 return;
             }
         }
-        let color = camera.shade(instance.transform.direction(face.normal), face.material[0]);
-        let binding = Binding::from_header(&face.header).filter(|_| !self.plain);
-        let opacity = opacity(&face.header);
-        if opacity == 0 {
+        let [x, y, z, ..] = points[0];
+        let away = dot(unit(face.normal), [x, y, z]) > 0.;
+        if away && h[1] & 0x10 == 0 {
             return;
         }
-        let translucent = opacity < 32 || binding.is_some_and(|b| b.has_alpha());
-        let mut clipped = [[0.; 5]; 8];
+        if h[6] & 0x1_0000 == 0 {
+            for (p, v) in points.iter_mut().zip(&face.vertices).take(face.count) {
+                p[5] = if h[1] & 0x20 != 0 {
+                    // The vertex carries its light instead of a normal.
+                    f32::from(v.attributes[0]) / 255.
+                } else {
+                    let n = if h[1] & 8 != 0 {
+                        v.attributes.map(|b| f32::from(b as i8) / 127.)
+                    } else {
+                        face.normal
+                    };
+                    let k = dot(unit(n), view.sun);
+                    (view.ambient + if away { -k } else { k }.max(0.)).min(1.)
+                };
+            }
+        }
+        let color = [24, 16, 8].map(|s| (h[4] >> s & 255) as f32);
+        let mut clipped = [[0.; 6]; 8];
         let len = clip(&points[..face.count], &mut clipped);
         for p in &mut clipped[..len] {
-            *p = camera.project(*p);
+            *p = view.project(*p);
             // Increase sample density in screen space only. The native
             // projection, inverse depth and texture coordinates stay intact.
             p[0] *= self.scale as f32;
             p[1] *= self.scale as f32;
         }
+        let limits = view.bounds.map(|v| v * self.scale);
+        let mut surface = None;
         for i in 2..len {
             let tri = [clipped[0], clipped[i - 1], clipped[i]];
-            let mut bounds = camera.bounds.map(|v| v * self.scale);
             let [a, b, c] = tri;
-            bounds[1] = bounds[1].max(a[1].min(b[1]).min(c[1]) as usize);
-            bounds[3] = bounds[3].min(a[1].max(b[1]).max(c[1]).ceil() as usize);
-            if bounds[3] <= bounds[1] {
+            let low = |i: usize| (a[i].min(b[i]).min(c[i]) as usize).max(limits[i]);
+            let high = |i: usize| (a[i].max(b[i]).max(c[i]).ceil() as usize).min(limits[i + 2]);
+            let bounds = [low(0), low(1), high(0), high(1)];
+            if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
                 continue;
             }
-            let pass = if translucent {
-                &mut self.deferred
-            } else {
-                &mut self.opaque
-            };
+            let surface = *surface.get_or_insert_with(|| {
+                let source = (instance.model, *h);
+                self.surfaces.push(Surface {
+                    color,
+                    texture,
+                    texels: [3, 4].map(|i| {
+                        let of = |f: fn(f32, f32) -> f32| {
+                            points[1..face.count]
+                                .iter()
+                                .fold(points[0][i], |a, p| f(a, p[i]))
+                        };
+                        let (low, high) = (of(f32::min), of(f32::max));
+                        let edge = ((high - low) / 2.).min(1. / 16.);
+                        [low + edge, high - edge]
+                    }),
+                    opacity,
+                    fog: view.fog,
+                    source,
+                });
+                self.surfaces.len() as u32 - 1
+            });
+            let blends = self.surfaces[surface as usize].blends();
+            let pass = &mut self.layers[view.layer][usize::from(blends)];
             pass.push(Triangle {
                 bounds,
                 tri,
-                color,
-                texture: binding,
-                opacity,
-                source: (instance.model, face.header),
+                surface,
             });
         }
+    }
+
+    fn rasterize(&mut self, textures: &Textures) {
+        let (width, height, rows) = (W * self.scale, H * self.scale, ROWS * self.scale);
+        // Ordered traversal keeps depth ties and blending the same for any
+        // number of threads.
+        let mut bins: Vec<[Vec<&Triangle>; 4]> = vec![Default::default(); height.div_ceil(rows)];
+        for (layer, passes) in self.layers.iter().enumerate() {
+            for t in passes.iter().flatten() {
+                for bin in &mut bins[t.bounds[1] / rows..=(t.bounds[3] - 1) / rows] {
+                    bin[layer].push(t);
+                }
+            }
+        }
+        // Do not pay for worker threads on small or empty submissions.
+        let small = self.layers.iter().flatten().map(Vec::len).sum::<usize>() < 256;
+        let workers = if small { 1 } else { self.workers };
+        let bands = self
+            .color
+            .chunks_mut(rows * width)
+            .zip(self.depth.chunks_mut(rows * width));
+        let bands = Mutex::new(bands.zip(&bins).enumerate());
+        let (surfaces, pick) = (&self.surfaces, self.pick);
+        let work = || {
+            loop {
+                let next = bands.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let Some((n, ((color, depth), bin))) = next else {
+                    return;
+                };
+                let mut band = Band {
+                    stride: width,
+                    start: n * rows,
+                    color,
+                    depth,
+                    pick,
+                };
+                let mut below = false;
+                for layer in bin.iter().filter(|l| !l.is_empty()) {
+                    if below {
+                        band.depth.fill(0.);
+                    }
+                    below = true;
+                    for t in layer {
+                        band.triangle(t, &surfaces[t.surface as usize], textures);
+                    }
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                scope.spawn(work);
+            }
+            work();
+        });
     }
 }
 
@@ -353,113 +389,119 @@ struct Band<'a> {
     color: &'a mut [u32],
     depth: &'a mut [f32],
     start: usize,
-    end: usize,
     pick: Option<usize>,
-    source: (u32, [u32; 7]),
 }
 
-impl<'a> Band<'a> {
-    #[cfg(test)]
-    fn new(color: &'a mut [u32], depth: &'a mut [f32], start: usize) -> Self {
-        Self::with_stride(color, depth, start, W)
-    }
-
-    fn with_stride(
-        color: &'a mut [u32],
-        depth: &'a mut [f32],
-        start: usize,
-        stride: usize,
-    ) -> Self {
-        Self {
-            stride,
-            start,
-            end: start + color.len() / stride,
-            color,
-            depth,
-            pick: None,
-            source: (0, [0; 7]),
-        }
-    }
-
-    fn triangle(
-        &mut self,
-        bounds: [usize; 4],
-        [a, b, c]: [Vert; 3],
-        color: u32,
-        texture: Option<(Binding, &Textures)>,
-        opacity: u32,
-    ) {
-        let edge = |a: Vert, b: Vert, x: f32, y: f32| {
-            (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])
-        };
-        let area = edge(a, b, c[0], c[1]);
+impl Band<'_> {
+    fn triangle(&mut self, t: &Triangle, s: &Surface, textures: &Textures) {
+        let [a, b, c] = t.tri;
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
         if !area.is_finite() || area.abs() < 0.0001 {
             return;
         }
-        let low = |i: usize| (a[i].min(b[i]).min(c[i]) as usize).max(bounds[i]);
-        let high = |i: usize| (a[i].max(b[i]).max(c[i]).ceil() as usize).min(bounds[i + 2]);
-        let x0 = low(0);
-        let x1 = high(0);
-        if x1 <= x0 {
-            return;
-        }
+        // Everything after the position is linear on the screen.
         let inv = area.recip();
-        for y in low(1).max(self.start)..high(1).min(self.end) {
-            for x in x0..x1 {
-                let j = (y - self.start) * self.stride + x;
-                let x = x as f32 + 0.5;
-                let y = y as f32 + 0.5;
-                let u = edge(b, c, x, y) * inv;
-                let v = edge(c, a, x, y) * inv;
-                let r = 1. - u - v;
-                if u < 0. || v < 0. || r < 0. {
+        let slope: [[f32; 2]; 4] = std::array::from_fn(|i| {
+            let (p, q) = (b[i + 2] - a[i + 2], c[i + 2] - a[i + 2]);
+            [
+                (p * (c[1] - a[1]) - q * (b[1] - a[1])) * inv,
+                (q * (b[0] - a[0]) - p * (c[0] - a[0])) * inv,
+            ]
+        });
+        // Texels for each pixel grow with the third power of the distance.
+        let m = |i: usize, j: usize| slope[i][0] * slope[j][1] - slope[i][1] * slope[j][0];
+        let k = |i: usize| a[i + 2] - slope[i][0] * a[0] - slope[i][1] * a[1];
+        let spread = (m(1, 2) * k(0) - m(0, 2) * k(1) + m(0, 1) * k(2)).abs();
+        let reach = if s.blends() { 1. + ON_TOP } else { 1. };
+        let rows = self.start + self.color.len() / self.stride;
+        for y in t.bounds[1].max(self.start)..t.bounds[3].min(rows) {
+            let cy = y as f32 + 0.5;
+            // Where the row crosses the edges. Half open, so that polygons
+            // side by side neither overlap nor leave a gap.
+            let (mut left, mut right) = (f32::MAX, f32::MIN);
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                let (p, q) = if p[1] <= q[1] { (p, q) } else { (q, p) };
+                if p[1] <= cy && cy < q[1] {
+                    let x = p[0] + (q[0] - p[0]) * ((cy - p[1]) / (q[1] - p[1]));
+                    left = left.min(x);
+                    right = right.max(x);
+                }
+            }
+            if left >= right {
+                continue;
+            }
+            let x0 = ((left - 0.5).ceil().max(0.) as usize).max(t.bounds[0]);
+            let x1 = ((right - 0.5).ceil().max(0.) as usize).min(t.bounds[2]);
+            if x0 >= x1 {
+                continue;
+            }
+            let row = (y - self.start) * self.stride;
+            let at = |i: usize| {
+                a[i + 2] + slope[i][0] * (x0 as f32 + 0.5 - a[0]) + slope[i][1] * (cy - a[1])
+            };
+            let mut p = [at(0), at(1), at(2), at(3)];
+            let (color, depth) = (
+                &mut self.color[row + x0..row + x1],
+                &mut self.depth[row + x0..row + x1],
+            );
+            for (n, (color, depth)) in color.iter_mut().zip(depth).enumerate() {
+                let [z, u, v, light] = p;
+                for (p, s) in p.iter_mut().zip(&slope) {
+                    *p += s[0];
+                }
+                if z * reach <= *depth {
                     continue;
                 }
-                let z = u * a[2] + v * b[2] + r * c[2];
-                if z <= self.depth[j] {
-                    continue;
+                let w = z.recip();
+                let light = (light * w).clamp(0., 1.);
+                let (mut rgb, mut alpha) = (s.color, 255);
+                if let Some(bind) = &s.texture {
+                    let area = spread * w * w * w;
+                    // Half the binary logarithm, in 256ths. The bits of a
+                    // number are close enough to it.
+                    let detail = ((area.to_bits() as i32) - (127 << 23)) >> 16;
+                    let Some([r, g, b, a]) = bind.sample(
+                        textures,
+                        (u * w).max(s.texels[0][0]).min(s.texels[0][1]),
+                        (v * w).max(s.texels[1][0]).min(s.texels[1][1]),
+                        detail,
+                    ) else {
+                        continue;
+                    };
+                    alpha = a;
+                    const K: f32 = 1. / 255.;
+                    rgb = [
+                        rgb[0] * r as f32 * K,
+                        rgb[1] * g as f32 * K,
+                        rgb[2] * b as f32 * K,
+                    ];
                 }
-                let (rgb, alpha) = match texture {
-                    // Perspective correct: u/w and v/w are linear on screen.
-                    Some((bind, tex)) => {
-                        let w = z.recip();
-                        let tu = (u * a[3] + v * b[3] + r * c[3]) * w;
-                        let tv = (u * a[4] + v * b[4] + r * c[4]) * w;
-                        let (texel, alpha) = bind.rgba(bind.sample(tex, tu, tv));
-                        (modulate(texel, color), alpha)
-                    }
-                    None => (color & 0xFFFFFF, 255),
-                };
-                let alpha = alpha * opacity / 32;
+                let alpha = alpha * s.opacity / 32;
                 if alpha == 0 {
                     continue;
                 }
-                if self.pick == Some(j + self.start * self.stride) {
-                    let w = z.recip();
-                    let (model, h) = self.source;
+                let fog = (s.fog.start + s.fog.density * w).clamp(0., 1.);
+                let k = light * (1. - fog);
+                let ch = |i: usize| (rgb[i] * k + s.fog.color[i] * fog) as u32;
+                let rgb = ch(0) << 16 | ch(1) << 8 | ch(2);
+                if self.pick == Some(self.start * self.stride + row + x0 + n) {
+                    let (model, h) = s.source;
                     eprintln!(
-                        "pick: model {model:08X} header {h:08X?} uv {:.1},{:.1} rgb {rgb:06X} alpha {alpha} texture {:?}",
-                        (u * a[3] + v * b[3] + r * c[3]) * w * texture.map_or(1., |t| t.0.uv_scale),
-                        (u * a[4] + v * b[4] + r * c[4]) * w * texture.map_or(1., |t| t.0.uv_scale),
-                        texture.map(|t| t.0)
+                        "pick: model {model:08X} header {h:08X?} uv {:.1},{:.1} w {w:.1} light {light:.2} rgb {rgb:06X} alpha {alpha} texture {:?}",
+                        u * w,
+                        v * w,
+                        s.texture
                     );
                 }
                 if alpha >= 255 {
-                    self.depth[j] = z;
-                    self.color[j] = 0xff000000 | rgb;
+                    *depth = depth.max(z);
+                    *color = 0xff000000 | rgb;
                 } else {
-                    self.color[j] = over(premultiply(rgb, alpha), self.color[j]);
+                    *color = over(premultiply(rgb, alpha), *color);
                 }
             }
         }
     }
-}
-
-/// A texel lit by the polygon's shaded color (0xRRGGBB result).
-#[inline]
-fn modulate([r, g, b]: [u32; 3], shade: u32) -> u32 {
-    let m = |t: u32, s: u32| t * (shade >> s & 255) / 255;
-    m(r, 16) << 16 | m(g, 8) << 8 | m(b, 0)
 }
 
 #[inline]
@@ -482,7 +524,7 @@ fn over(src: u32, dst: u32) -> u32 {
         }
     }
 }
-const SECOND: u32 = 0x800000;
+
 fn clip(input: &[Vert], out: &mut [Vert; 8]) -> usize {
     let mut prev = input[input.len() - 1];
     let mut n = 0;
@@ -505,193 +547,312 @@ fn clip(input: &[Vert], out: &mut [Vert; 8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::display_list::Transform;
+    use crate::geometry::Vertex;
+
+    fn view() -> View {
+        View {
+            bounds: [0, 0, W, H],
+            layer: 0,
+            focal: [W as f32; 2],
+            center: [W as f32 / 2., H as f32 / 2.],
+            sun: [0., 0., 0.75],
+            ambient: 0.25,
+            fog: Fog::default(),
+        }
+    }
+
+    /// A square facing the camera, `depth` units in front of it.
+    fn square(depth: i32, size: i32, header: [u32; 7]) -> Face {
+        let corner = |x, y| Vertex {
+            position: [x, y, -depth],
+            uv: [0; 2],
+            attributes: [0; 3],
+        };
+        Face {
+            normal: [0., 0., 1.],
+            vertices: [
+                corner(-size, -size),
+                corner(size, -size),
+                corner(size, size),
+                corner(-size, size),
+            ],
+            count: 4,
+            material: [0; 3],
+            header,
+        }
+    }
+
+    const SOLID: u32 = 32 << 18;
+    fn header(rgb: u32, word6: u32) -> [u32; 7] {
+        [0, 0, 0, 0, rgb << 8, 0, word6]
+    }
+
+    fn draw(raster: &mut Raster, view: &View, transform: Transform, face: &Face) {
+        let instance = Instance {
+            viewport: 0,
+            node: 0,
+            model: 0,
+            transform,
+            projection: [1.; 4],
+        };
+        raster.face(&instance, view, 1., face);
+    }
+
+    fn center(raster: &mut Raster) -> u32 {
+        raster.color.fill(0);
+        raster.depth.fill(0.);
+        raster.rasterize(&Textures::default());
+        raster.color[raster.scale * raster.scale * W * H / 2 + raster.scale * W / 2]
+    }
+
     #[test]
     fn clips_before_perspective_division() {
-        let mut out = [[0.; 5]; 8];
+        let mut out = [[0.; 6]; 8];
+        let p = |x, y, z| [x, y, z, 0., 0., 0.];
         assert_eq!(
-            clip(
-                &[
-                    [0., 0., 1., 0., 0.],
-                    [1., 0., -2., 0., 0.],
-                    [0., 1., -2., 0., 0.]
-                ],
-                &mut out
-            ),
+            clip(&[p(0., 0., 1.), p(1., 0., -2.), p(0., 1., -2.)], &mut out),
             4
         );
         assert!(out[..4].iter().all(|p| p[2] <= -NEAR));
-        assert_eq!(clip(&[[0.; 5]; 4], &mut out), 0);
-    }
-    #[test]
-    fn scaled_diagonal_has_independent_samples_beyond_native_bounds() {
-        let mut r = Raster::at_scale(4);
-        let x = W * 2;
-        let y = H * 2;
-        let a = x as f32;
-        let b = y as f32;
-        r.opaque.push(Triangle {
-            bounds: [x, y, x + 4, y + 4],
-            tri: [
-                [a, b, 1., 0., 0.],
-                [a + 4., b, 1., 0., 0.],
-                [a, b + 4., 1., 0., 0.],
-            ],
-            color: 0xffaa0000,
-            texture: None,
-            opacity: 32,
-            source: (0, [0; 7]),
-        });
-        r.rasterize(&Textures::default());
-        assert_eq!(r.color[y * W * 4 + x], 0xffaa0000);
-        assert_eq!(r.color[(y + 3) * W * 4 + x + 3], 0);
+        assert_eq!(clip(&[[0.; 6]; 4], &mut out), 0);
     }
 
     #[test]
-    fn scanline_bands_match_one_pass_with_overlapping_alpha() {
-        let mut r = Raster::new();
-        let tex = Textures::default();
-        for index in 0..256 {
-            let y = index as f32 * 1.5;
-            let make = |z, opacity, color| Triangle {
-                bounds: [1, y as usize, 120, H],
-                tri: [
-                    [0., y, z, 0., 0.],
-                    [110., y, z, 0., 0.],
-                    [0., y + 11., z, 0., 0.],
-                ],
-                color,
-                texture: None,
-                opacity,
-                source: (0, [0; 7]),
-            };
-            r.opaque.push(make(0.2, 32, 0xffaa0000));
-            r.deferred.push(make(
-                0.8,
-                16,
-                if index % 2 == 0 {
-                    0xff00ff00
-                } else {
-                    0xff0000ff
-                },
-            ));
-        }
-        r.workers = 1;
-        r.rasterize(&tex);
-        let reference = (r.color.clone(), r.depth.clone());
-        assert_ne!(reference.0[96 * W + 1], 0);
-        r.color.fill(0);
-        r.depth.fill(0.);
-        r.workers = 4;
-        r.rasterize(&tex);
-        assert!(reference.0 == r.color);
-        assert!(reference.1 == r.depth);
-    }
-
-    #[test]
-    fn restricts_depth_and_coverage_to_the_viewport() {
-        let mut r = Raster::new();
-        for (d, c) in [(0.8, 1), (0.5, 2)] {
-            let p = |x, y| [x, y, d, 0., 0.];
-            Band::new(&mut r.color, &mut r.depth, 0).triangle(
-                [1, 1, 3, 3],
-                [p(0., 0.), p(0., 10.), p(10., 0.)],
-                c,
-                None,
-                32,
-            );
-        }
-        assert_eq!(r.color[W + 1], 0xff000001);
-        assert_eq!(r.color.iter().filter(|&&c| c != 0).count(), 4);
-    }
-    #[test]
-    fn textures_are_sampled_perspective_correct_and_lit() {
-        // A 32 x 32 texture: left half red, right half blue.
-        let mut tex = Textures::default();
-        let up = crate::texture::Upload::parse(0x0005_555C, 0).unwrap();
-        let texel = |i: usize| {
-            if crate::texture::untile(i, 32).0 < 16 {
-                0x7C00u32
-            } else {
-                0x001F
+    fn higher_layers_cover_lower_ones_at_any_depth() {
+        // Star Wars Trilogy: stars on layer 0 in front of ships on layer 2.
+        for near_first in [false, true] {
+            let mut r = Raster::at_scale(1);
+            let near = square(2, 1, header(0xff0000, SOLID));
+            let far = square(50, 20, header(0x00ff00, SOLID));
+            let (low, high) = (view(), View { layer: 2, ..view() });
+            if near_first {
+                draw(&mut r, &low, Transform::default(), &near);
             }
+            draw(&mut r, &high, Transform::default(), &far);
+            if !near_first {
+                draw(&mut r, &low, Transform::default(), &near);
+            }
+            assert_eq!(center(&mut r), 0xff00ff00);
+            // On one layer the nearer polygon wins.
+            draw(&mut r, &high, Transform::default(), &near);
+            assert_eq!(center(&mut r), 0xffff0000);
+        }
+    }
+
+    #[test]
+    fn back_faces_are_left_out_unless_marked_two_sided() {
+        let turned = Transform {
+            axes: [[-1., 0., 0.], [0., 1., 0.], [0., 0., -1.]],
+            origin: [0., 0., -8.],
         };
-        tex.place(&up, |n| texel(2 * n) << 16 | texel(2 * n + 1));
-        let bind = Binding::from_header(&[0, 0, 0, 0, 0x20, 0, 0x400]).unwrap(); // x = 0
-        // A quad leaning away: the near edge (1/w = 1) is at x = 0, the far
-        // one (1/w = 1/3) at x = 40. Texture u runs 0..32 texels across.
-        let near = |y: f32, u: f32| [0., y, 1., u * 8., 0.];
-        let far = |y: f32, u: f32| [40., y, 1. / 3., u * 8. / 3., 0.];
-        let mut r = Raster::new();
-        let quad = [near(0., 0.), far(0., 32.), far(40., 32.), near(40., 0.)];
-        for t in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
-            Band::new(&mut r.color, &mut r.depth, 0).triangle(
-                [0, 0, W, H],
-                t,
-                0xff808080,
-                Some((bind, &tex)),
-                32,
+        for (flags, seen) in [(0, false), (0x10, true)] {
+            let mut r = Raster::at_scale(1);
+            let mut face = square(0, 2, header(0xffffff, SOLID));
+            face.header[1] = flags;
+            draw(&mut r, &view(), turned, &face);
+            assert_eq!(center(&mut r) != 0, seen);
+        }
+    }
+
+    #[test]
+    fn light_is_ambient_plus_sun_and_fog_grows_with_distance() {
+        let mut r = Raster::at_scale(1);
+        draw(
+            &mut r,
+            &view(),
+            Transform::default(),
+            &square(4, 2, header(0xc86400, SOLID)),
+        );
+        assert_eq!(center(&mut r), 0xffc86400);
+        let mut r = Raster::at_scale(1);
+        let shade = View {
+            sun: [0.; 3],
+            ..view()
+        };
+        draw(
+            &mut r,
+            &shade,
+            Transform::default(),
+            &square(4, 2, header(0xc86400, SOLID)),
+        );
+        assert_eq!(center(&mut r), 0xff321900);
+        // Word 6 bit 16: the plain color.
+        let mut r = Raster::at_scale(1);
+        draw(
+            &mut r,
+            &shade,
+            Transform::default(),
+            &square(4, 2, header(0xc86400, SOLID | 0x1_0000)),
+        );
+        assert_eq!(center(&mut r), 0xffc86400);
+        let fog = View {
+            fog: Fog {
+                color: [0., 0., 200.],
+                start: 0.,
+                density: 0.125,
+            },
+            ..view()
+        };
+        let mut r = Raster::at_scale(1);
+        draw(
+            &mut r,
+            &fog,
+            Transform::default(),
+            &square(4, 2, header(0xc86400, SOLID)),
+        );
+        assert_eq!(center(&mut r), 0xff643264);
+    }
+
+    #[test]
+    fn fog_can_begin_at_a_distance() {
+        let mut bus = Capture::default();
+        let mut put = |n: u32, v: u32| bus.write(0x8e00_0000 + 4 * n, 4, u64::from(v.swap_bytes()));
+        put(20, 1536 << 16 | 1984);
+        put(34, 0x8c28f0);
+        put(35, 0.5f32.to_bits());
+        put(37, 0xff_f200);
+        let instance = |transform| Instance {
+            viewport: 0x80_0000,
+            node: 0,
+            model: 0,
+            projection: [1., 1., 0.5, 0.5],
+            transform,
+        };
+        let fog = View::new(&bus, instance(Transform::default())).unwrap().fog;
+        assert_eq!((fog.start, fog.density), (-14., 0.5));
+        for (depth, color) in [(15, 0xffc86400u32), (29, 0xffaa4678), (31, 0xff8c28f0)] {
+            let mut r = Raster::at_scale(1);
+            let square = square(depth, 40, header(0xc86400, SOLID | 0x1_0000));
+            draw(
+                &mut r,
+                &View { fog, ..view() },
+                Transform::default(),
+                &square,
+            );
+            assert_eq!(center(&mut r), color, "at {depth}");
+        }
+    }
+
+    #[test]
+    fn a_see_through_polygon_lies_on_top_of_the_wall_it_is_painted_on() {
+        // The white line is behind the wall by a rounding error, then by more.
+        for (behind, on_top) in [(0, true), (1, true), (40, false)] {
+            let mut r = Raster::at_scale(1);
+            for (depth, h) in [
+                (4000, header(0xff0000, SOLID)),
+                (4000 + behind, header(0xffffff, 16 << 18)),
+            ] {
+                draw(
+                    &mut r,
+                    &view(),
+                    Transform::default(),
+                    &square(depth, 2000, h),
+                );
+            }
+            let c = center(&mut r);
+            assert_eq!(c & 255 > 0, on_top, "{behind}: {c:08X}");
+        }
+        // A solid polygon gets no such help.
+        let mut r = Raster::at_scale(1);
+        for (depth, color) in [(4000, 0xff0000), (4001, 0x00ff00)] {
+            let h = header(color, SOLID);
+            draw(
+                &mut r,
+                &view(),
+                Transform::default(),
+                &square(depth, 2000, h),
             );
         }
-        // u = (32 t / 3) / (1 - 2 t / 3) texels at t = x / 40: the texture's
-        // middle (u = 16) lands at t = 3/4, x = 30. Affine mapping would
-        // put it at x = 20. Texels are lit by the half-bright shade.
-        let at = |x: usize| r.color[20 * W + x];
-        assert_eq!([at(5), at(25), at(29)], [0xff800000; 3]);
-        assert_eq!([at(31), at(38)], [0xff000080; 2]);
+        assert_eq!(center(&mut r) & 0xffff, 0);
     }
+
     #[test]
-    fn translucent_polygons_blend_without_hiding_what_is_behind() {
-        let mut r = Raster::new();
-        let p = |x, y, d| [x, y, d, 0., 0.];
-        let tri = |d| [p(0., 0., d), p(0., 20., d), p(20., 0., d)];
-        // Opaque red far away, then a half-opaque (16/32) white in front.
-        Band::new(&mut r.color, &mut r.depth, 0).triangle(
-            [0, 0, W, H],
-            tri(0.2),
-            0xffff0000,
-            None,
-            32,
+    fn a_texture_does_not_begin_again_at_the_edge_of_its_polygon() {
+        let mut face = square(4, 2, header(0xffffff, SOLID | 0x400));
+        let to = Binding::from_header(&face.header).unwrap().uv_scale.recip() * 64.;
+        for (n, v) in face.vertices.iter_mut().enumerate() {
+            v.uv = [n & 1, n >> 1].map(|far| if far == 1 { to as _ } else { 0 });
+        }
+        let mut r = Raster::at_scale(1);
+        draw(&mut r, &view(), Transform::default(), &face);
+        for [low, high] in r.surfaces[0].texels {
+            assert!(low > 0. && low < 0.1, "{low}");
+            assert!(high < 64. && high > 63.9, "{high}");
+        }
+    }
+
+    #[test]
+    fn translucent_polygons_blend_and_take_no_depth() {
+        let mut r = Raster::at_scale(1);
+        draw(
+            &mut r,
+            &view(),
+            Transform::default(),
+            &square(2, 1, header(0xffffff, 16 << 18)),
         );
-        Band::new(&mut r.color, &mut r.depth, 0).triangle(
-            [0, 0, W, H],
-            tri(0.8),
-            0xffffffff,
-            None,
-            16,
+        draw(
+            &mut r,
+            &view(),
+            Transform::default(),
+            &square(4, 2, header(0xff0000, SOLID)),
         );
-        let c = r.color[2 * W + 2];
-        assert_eq!(c >> 24, 255);
-        assert!(
-            (0x7e..=0x81).contains(&(c & 255)) && c >> 16 & 255 == 255,
-            "{c:08X}"
+        let c = center(&mut r);
+        assert_eq!(c >> 16, 0xffff);
+        assert!((0x7e..=0x81).contains(&(c & 255)), "{c:08X}");
+        assert!((r.depth[H / 2 * W + W / 2] - 0.25).abs() < 1e-6);
+        // Alone it keeps its coverage for the 2D layers behind.
+        let mut r = Raster::at_scale(1);
+        draw(
+            &mut r,
+            &view(),
+            Transform::default(),
+            &square(2, 1, header(0xffffff, 16 << 18)),
         );
-        // It did not take the depth: an opaque green between them wins.
-        Band::new(&mut r.color, &mut r.depth, 0).triangle(
-            [0, 0, W, H],
-            tri(0.5),
-            0xff00ff00,
-            None,
-            32,
+        assert_eq!(center(&mut r) >> 24, 127);
+        // Nothing at all without opacity.
+        let mut r = Raster::at_scale(1);
+        draw(
+            &mut r,
+            &view(),
+            Transform::default(),
+            &square(2, 1, header(0xffffff, 0)),
         );
-        assert_eq!(r.color[2 * W + 2], 0xff00ff00);
-        // Alone over the 2D layer it keeps its coverage until composited.
-        let mut r = Raster::new();
-        Band::new(&mut r.color, &mut r.depth, 0).triangle(
-            [0, 0, W, H],
-            tri(0.8),
-            0xffffffff,
-            None,
-            16,
-        );
-        let c = r.color[2 * W + 2];
-        assert!((0x7e..=0x81).contains(&(c >> 24)), "{c:08X}");
-        let out = over(c, 0xff0000ff);
-        assert_eq!(out >> 24, 255);
-        assert!(
-            out & 255 >= 0xfd && (0x7e..=0x81).contains(&(out >> 16 & 255)),
-            "{out:08X}"
-        );
-        assert_eq!(opacity(&[0, 0, 0, 0, 0, 0, 0x0041_8000]), 16);
-        assert_eq!(opacity(&[0, 0, 0, 0, 0, 0, 0x0482_8400]), 32);
+        assert_eq!(center(&mut r), 0);
+    }
+
+    #[test]
+    fn neighbors_share_their_edge_and_any_number_of_threads_gives_one_picture() {
+        let picture = |workers, scale| {
+            let mut r = Raster::at_scale(scale);
+            r.workers = workers;
+            for n in 0..200 {
+                let at = Transform {
+                    origin: [(n % 20) as f32 - 10., (n / 20) as f32 - 5., -12.],
+                    ..Transform::default()
+                };
+                let cell = Vertex {
+                    position: [0; 3],
+                    uv: [0; 2],
+                    attributes: [0; 3],
+                };
+                let mut face = square(0, 1, header(0x010101 * (n as u32 + 40), 16 << 18));
+                face.vertices = [[0, 0], [1, 0], [1, 1], [0, 1]].map(|[x, y]| Vertex {
+                    position: [x, y, 0],
+                    ..cell
+                });
+                draw(&mut r, &view(), at, &face);
+            }
+            center(&mut r);
+            (r.color, r.depth)
+        };
+        let one = picture(1, 1);
+        assert!(one == picture(4, 1));
+        // Translucent cells: a gap or an overlap would change the alpha.
+        for scale in [1, 3] {
+            let (color, _) = picture(2, scale);
+            let row = &color[scale * scale * W * H / 2 + scale * 60..][..scale * 300];
+            assert!(row.iter().all(|c| c >> 24 == 127));
+        }
     }
 }
