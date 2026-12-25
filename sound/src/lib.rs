@@ -1,10 +1,12 @@
 //! Sound processor board for SCSP-equipped Model systems.
 //! MC68000 and synthesis are supplied by the owner's CPU and sound libraries.
 //! Board decode and ROM windows are provisional. External data arrives over MIDI.
+mod music;
 #[cfg(test)]
 mod tests;
 use aruan_m68k::{Bus, M68000};
 use aruangen::saturn::scsp::{CPU_PER_SAMPLE, Scsp};
+use music::Music;
 use std::collections::{BTreeMap, VecDeque};
 
 struct Board {
@@ -141,6 +143,8 @@ pub struct Sound {
     prev: [i16; 2],
     scratch: Vec<i16>,
     extra: Vec<i16>,
+    music: Option<Music>,
+    music_pcm: Vec<i32>,
 }
 impl Sound {
     pub fn new(mut program: Vec<u8>, mut samples: Vec<u8>, swap: bool) -> Result<Self, String> {
@@ -187,7 +191,14 @@ impl Sound {
             prev: [0; 2],
             scratch: Vec::new(),
             extra: Vec::new(),
+            music: None,
+            music_pcm: Vec::new(),
         })
+    }
+    /// Adds the digital music board: its CPU's program and the track ROM.
+    pub fn add_music(&mut self, program: Vec<u8>, tracks: Vec<u8>) -> Result<(), String> {
+        self.music = Some(Music::new(program, tracks)?);
+        Ok(())
     }
     pub fn midi(&mut self, byte: u8) -> bool {
         if self.pending.len() >= 256 {
@@ -203,6 +214,9 @@ impl Sound {
             if self.serial_phase >= 44100 {
                 self.serial_phase -= 44100;
                 let b = self.pending.pop_front().unwrap();
+                if let Some(music) = &mut self.music {
+                    music.receive(b);
+                }
                 if self.board.rx.len() == 4 {
                     self.board.overrun = true;
                 } else {
@@ -228,6 +242,9 @@ impl Sound {
         if let Some(second) = &mut self.board.second {
             second.run(1, &[]);
         }
+        if let Some(music) = &mut self.music {
+            self.music_pcm.extend(music.tick());
+        }
         self.elapsed += 1;
     }
     /// Stereo signed 16-bit, 44100 Hz. The caller owns rate conversion.
@@ -244,6 +261,15 @@ impl Sound {
                 *p = p.saturating_add(*q);
             }
         }
+        for (p, m) in self
+            .scratch
+            .iter_mut()
+            .rev()
+            .zip(self.music_pcm.iter().rev())
+        {
+            *p = (i32::from(*p) + m).clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+        }
+        self.music_pcm.clear();
         out.extend_from_slice(&self.scratch);
     }
     /// One 60 Hz frame. Interpolate from the preceding sample at the boundary.
@@ -268,7 +294,7 @@ impl Sound {
     }
     pub fn save_state(&self) -> Vec<u8> {
         let mut w = aruan_snap::Writer::new();
-        w.u32(2);
+        w.u32(3);
         w.u32(crc32fast::hash(&self.board.program));
         w.u32(crc32fast::hash(&self.board.samples));
         self.cpu.save(&mut w);
@@ -291,6 +317,10 @@ impl Sound {
         w.bytes(&self.board.rx.iter().copied().collect::<Vec<_>>());
         w.u64(self.board.consumed);
         w.u64(self.board.writes);
+        w.bool(self.music.is_some());
+        if let Some(music) = &self.music {
+            music.save(&mut w);
+        }
         w.u32(crc32fast::hash(&w.buf));
         w.buf
     }
@@ -303,7 +333,8 @@ impl Sound {
             return Err("Damaged audio state".into());
         }
         let mut r = aruan_snap::Reader::new(payload);
-        if r.u32()? != 2
+        let version = r.u32()?;
+        if !(2..=3).contains(&version)
             || r.u32()? != crc32fast::hash(&self.board.program)
             || r.u32()? != crc32fast::hash(&self.board.samples)
         {
@@ -331,6 +362,17 @@ impl Sound {
         let rx = r.bytes()?;
         let consumed = r.u64()?;
         let writes = r.u64()?;
+        // States from before the music board leave it as it is.
+        let music = if version >= 3 && r.bool()? {
+            Some(
+                self.music
+                    .as_ref()
+                    .ok_or("Audio state mismatch")?
+                    .load(&mut r)?,
+            )
+        } else {
+            None
+        };
         if r.remaining() != 0
             || pending.len() > 256
             || rx.len() > 4
@@ -338,6 +380,9 @@ impl Sound {
             || !(-4096..=0).contains(&debt)
         {
             return Err("Invalid audio state".into());
+        }
+        if music.is_some() {
+            self.music = music;
         }
         self.cpu = cpu;
         self.board.chip = chip;
@@ -363,6 +408,9 @@ impl Sound {
         );
         for (addr, count) in self.board.unknown.iter().take(6) {
             s += &format!(" {addr:x}/{count}");
+        }
+        if let Some(music) = &self.music {
+            s += &music.report();
         }
         s
     }

@@ -112,8 +112,10 @@ version = "0.1.0"
 dependencies = [
  "aruan-m68k",
  "aruan-snap",
+ "aruan-z80",
  "aruangen",
  "crc32fast",
+ "symphonia",
 ]
 
 [[package]]

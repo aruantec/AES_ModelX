@@ -8,6 +8,8 @@ description = "Sega Model arcade sound board"
 
 [dependencies]
 aruan-m68k = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
+aruan-z80 = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
 aruan-snap = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
 aruangen = { git = "https://github.com/aruantec/AES_GEN", branch = "main" }
 crc32fast = "1"
+symphonia = { version = "0.6.1", default-features = false, features = ["mp2"] }
